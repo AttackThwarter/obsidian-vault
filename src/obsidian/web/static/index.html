@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="obsidian-token" content="__OBSIDIAN_TOKEN__" />
+  <title>Obsidian Vault — Quantum-Resistant Security Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">OBSIDIAN VAULT</div>
+          <div class="brand-sub" data-i18n="subtitle">رمزنگاری فوق‌محرمانه پساکوانتومی</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="dashboard" data-i18n="nav_dashboard">داشبورد امنیتی</button>
+        <button class="nav-btn" data-tab="standalone" data-i18n="nav_standalone">رمزنگاری مستقل</button>
+        <button class="nav-btn" data-tab="backup" data-i18n="nav_backup">بکاپ و بازیابی</button>
+        <button class="nav-btn" data-tab="identities" data-i18n="nav_identities">هویت‌های PQC و کلود</button>
+        <button class="nav-btn" data-tab="settings" data-i18n="nav_settings">الگوریتم‌ها و تنظیمات</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="quick-controls">
+          <button id="btn-lang" class="btn btn-ghost btn-sm">EN / فارسی</button>
+          <button id="btn-airgap" class="btn btn-outline btn-sm" data-i18n="airgap_off">حالت Air-Gap: خاموش</button>
+        </div>
+        <button id="btn-panic" class="btn btn-danger btn-block" data-i18n="panic_btn">
+          پاک‌سازی اضطراری RAM (Panic)
+        </button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <h1 id="page-title" data-i18n="nav_dashboard">داشبورد امنیتی</h1>
+        <div class="status-pills">
+          <span class="pill" id="pill-shield">Shield: ...</span>
+          <span class="pill" id="pill-airgap">Air-Gap: ...</span>
+          <span class="pill" id="pill-ram">RAM Buffers: 0</span>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- TAB 1: DASHBOARD -->
+      <section id="tab-dashboard" class="tab-panel active">
+        <div class="grid-3">
+          <div class="card stat-card">
+            <div class="stat-label" data-i18n="stat_shield">سپر ضدجرم‌شناسی (Anti-Forensics)</div>
+            <div class="stat-val" id="dash-shield">—</div>
+            <div class="stat-hint" data-i18n="stat_shield_hint">غیرفعال‌سازی Core Dump و Traceback امن</div>
+          </div>
+          <div class="card stat-card">
+            <div class="stat-label" data-i18n="stat_pqc">معماری پساکوانتومی NIST</div>
+            <div class="stat-val accent">ML-KEM-1024 + ML-DSA-87</div>
+            <div class="stat-hint" data-i18n="stat_pqc_hint">استاندارد FIPS 203 و FIPS 204 (سطح ۵ کوانتومی)</div>
+          </div>
+          <div class="card stat-card">
+            <div class="stat-label" data-i18n="stat_identities">هویت‌های PQC ذخیره‌شده</div>
+            <div class="stat-val" id="dash-id-count">0</div>
+            <div class="stat-hint" data-i18n="stat_identities_hint">کلید خصوصی همیشه رمزنگاری‌شده با Argon2id</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2 data-i18n="active_cascade_title">زنجیره رمزنگاری فعال (Multi-Layer Cascade)</h2>
+          <div id="dash-pipeline" class="pipeline-chips"></div>
+          <p class="muted" data-i18n="active_cascade_hint">
+            هر لایه کلید ۲۵۶ بیتی کاملاً مستقل مشتق‌شده از HKDF-SHA512 و Context Binding اختصاصی دارد.
+          </p>
+        </div>
+
+        <div class="card">
+          <h2 data-i18n="registered_algos_title">الگوریتم‌های ثبت‌شده در رجیستری (پلاگین‌پذیر)</h2>
+          <div id="dash-algos" class="algo-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: STANDALONE ENCRYPT / DECRYPT -->
+      <section id="tab-standalone" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h2 data-i18n="st_enc_title">رمزنگاری مستقل (فایل یا پوشه → .obsvault)</h2>
+            <form id="form-st-encrypt" class="form">
+              <label>
+                <span data-i18n="lbl_source_path">مسیر فایل یا پوشه مبدأ</span>
+                <input type="text" name="source_path" required placeholder="/path/to/secret_folder_or_file" />
+              </label>
+              <label>
+                <span data-i18n="lbl_output_file">مسیر فایل خروجی (.obsvault)</span>
+                <input type="text" name="output_file" required placeholder="/path/to/output.obsvault" />
+              </label>
+              <div class="row-2">
+                <label>
+                  <span data-i18n="lbl_mode">حالت امنیت</span>
+                  <select name="mode" id="st-enc-mode">
+                    <option value="hybrid_pqc" data-i18n="opt_hybrid">هیبریدی پساکوانتومی (Argon2id + ML-KEM-1024)</option>
+                    <option value="password_only" data-i18n="opt_pwd_only">فقط پسورد (Argon2id + زنجیره ۲۵۶ بیتی)</option>
+                  </select>
+                </label>
+                <label>
+                  <span data-i18n="lbl_identity">هویت پساکوانتومی (PQC)</span>
+                  <select name="identity_name" class="identity-select"></select>
+                </label>
+              </div>
+              <label>
+                <span data-i18n="lbl_password">گذرواژه اصلی (Master Password)</span>
+                <input type="password" name="password" autocomplete="new-password" required />
+              </label>
+              <div class="checkbox-row">
+                <label class="chk"><input type="checkbox" name="enable_padding" checked /> <span data-i18n="chk_padding">Padding مخفی‌سازی سایز فایل</span></label>
+                <label class="chk"><input type="checkbox" name="sign_with_private" checked /> <span data-i18n="chk_sign">امضای دیجیتال ML-DSA-87</span></label>
+                <label class="chk danger-chk"><input type="checkbox" name="shred_source" /> <span data-i18n="chk_shred">حذف امن مبدأ پس از رمزنگاری (Shred)</span></label>
+              </div>
+              <button type="submit" class="btn btn-primary" data-i18n="btn_encrypt">شروع رمزنگاری فوق‌محرمانه</button>
+            </form>
+            <div id="prog-st-enc" class="progress-box hidden"></div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="st_dec_title">رمزگشایی مستقل (.obsvault → فایل/پوشه)</h2>
+            <form id="form-st-decrypt" class="form">
+              <label>
+                <span data-i18n="lbl_vault_file">مسیر فایل .obsvault</span>
+                <input type="text" name="vault_file" required placeholder="/path/to/output.obsvault" />
+              </label>
+              <label>
+                <span data-i18n="lbl_restore_dir">مسیر پوشه مقصد بازیابی</span>
+                <input type="text" name="output_path" required placeholder="/path/to/restored" />
+              </label>
+              <label>
+                <span data-i18n="lbl_identity_opt">هویت پساکوانتومی (فقط برای فایل‌های هیبریدی PQC)</span>
+                <select name="identity_name" class="identity-select-optional"></select>
+              </label>
+              <label>
+                <span data-i18n="lbl_password">گذرواژه اصلی (Master Password)</span>
+                <input type="password" name="password" autocomplete="current-password" required />
+              </label>
+              <button type="submit" class="btn btn-success" data-i18n="btn_decrypt">احراز اصالت و رمزگشایی</button>
+            </form>
+            <div id="prog-st-dec" class="progress-box hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: BACKUP & RESTORE -->
+      <section id="tab-backup" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h2 data-i18n="bk_title">پشتیبان‌گیری امن (لوکال / گوگل درایو)</h2>
+            <form id="form-backup" class="form">
+              <label>
+                <span data-i18n="lbl_source_path">مسیر فایل یا پوشه مبدأ</span>
+                <input type="text" name="source_path" required placeholder="/path/to/data" />
+              </label>
+              <div class="row-2">
+                <label>
+                  <span data-i18n="lbl_storage">مقصد ذخیره‌سازی</span>
+                  <select name="storage_type" id="bk-storage-type">
+                    <option value="local" data-i18n="opt_local">دیسک محلی / هارد اکسترنال</option>
+                    <option value="gdrive" data-i18n="opt_gdrive">Google Drive (رمزنگاری Zero-Knowledge)</option>
+                  </select>
+                </label>
+                <label>
+                  <span data-i18n="lbl_snap_mode">مدل Snapshot</span>
+                  <select name="snapshot_mode">
+                    <option value="full" data-i18n="opt_full">مستقل کامل (Full — حداکثر ایزوله‌سازی)</option>
+                    <option value="incremental" data-i18n="opt_inc">افزایشی (Incremental — فقط تغییرات)</option>
+                  </select>
+                </label>
+              </div>
+              <label id="bk-local-wrap">
+                <span data-i18n="lbl_local_vault">مسیر پوشه Vault محلی</span>
+                <input type="text" name="local_dir" placeholder="/path/to/local_vault" />
+              </label>
+              <div id="bk-gdrive-wrap" class="row-2 hidden">
+                <label>
+                  <span data-i18n="lbl_gdrive_profile">پروفایل رمزنگاری‌شده Google Drive</span>
+                  <select name="gdrive_profile" class="gdrive-select"></select>
+                </label>
+                <label>
+                  <span data-i18n="lbl_gdrive_folder">نام پوشه در Drive</span>
+                  <input type="text" name="gdrive_folder" value="ObsidianVault" />
+                </label>
+              </div>
+              <div class="row-2">
+                <label>
+                  <span data-i18n="lbl_mode">حالت امنیت</span>
+                  <select name="mode">
+                    <option value="hybrid_pqc" data-i18n="opt_hybrid">هیبریدی پساکوانتومی (Argon2id + ML-KEM-1024)</option>
+                    <option value="password_only" data-i18n="opt_pwd_only">فقط پسورد (Argon2id + زنجیره ۲۵۶ بیتی)</option>
+                  </select>
+                </label>
+                <label>
+                  <span data-i18n="lbl_identity">هویت پساکوانتومی</span>
+                  <select name="identity_name" class="identity-select"></select>
+                </label>
+              </div>
+              <label>
+                <span data-i18n="lbl_password">گذرواژه اصلی</span>
+                <input type="password" name="password" required />
+              </label>
+              <div class="checkbox-row">
+                <label class="chk"><input type="checkbox" name="enable_padding" checked /> <span data-i18n="chk_padding">Padding مخفی‌سازی سایز فایل</span></label>
+                <label class="chk"><input type="checkbox" name="sign_with_private" checked /> <span data-i18n="chk_sign">امضای دیجیتال ML-DSA-87</span></label>
+              </div>
+              <button type="submit" class="btn btn-primary" data-i18n="btn_backup">ایجاد Snapshot رمزنگاری‌شده</button>
+            </form>
+            <div id="prog-backup" class="progress-box hidden"></div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="rs_title">بازیابی و بررسی یکپارچگی Snapshot</h2>
+            <form id="form-restore" class="form">
+              <div class="row-2">
+                <label>
+                  <span data-i18n="lbl_storage">منبع ذخیره‌سازی</span>
+                  <select name="storage_type" id="rs-storage-type">
+                    <option value="local" data-i18n="opt_local">دیسک محلی / هارد اکسترنال</option>
+                    <option value="gdrive" data-i18n="opt_gdrive">Google Drive</option>
+                  </select>
+                </label>
+                <label>
+                  <span data-i18n="lbl_snap_id">شناسه Snapshot (خالی = آخرین نسخه)</span>
+                  <input type="text" name="snapshot_id" id="rs-snap-id" placeholder="latest" />
+                </label>
+              </div>
+              <label id="rs-local-wrap">
+                <span data-i18n="lbl_local_vault">مسیر پوشه Vault محلی</span>
+                <input type="text" name="local_dir" id="rs-local-dir" placeholder="/path/to/local_vault" />
+              </label>
+              <div id="rs-gdrive-wrap" class="row-2 hidden">
+                <label>
+                  <span data-i18n="lbl_gdrive_profile">پروفایل Google Drive</span>
+                  <select name="gdrive_profile" class="gdrive-select"></select>
+                </label>
+                <label>
+                  <span data-i18n="lbl_gdrive_folder">نام پوشه در Drive</span>
+                  <input type="text" name="gdrive_folder" value="ObsidianVault" />
+                </label>
+              </div>
+              <label>
+                <span data-i18n="lbl_restore_dir">مسیر پوشه مقصد بازیابی</span>
+                <input type="text" name="output_path" required placeholder="/path/to/restored" />
+              </label>
+              <div class="row-2">
+                <label>
+                  <span data-i18n="lbl_identity_opt">هویت پساکوانتومی (در صورت هیبریدی)</span>
+                  <select name="identity_name" class="identity-select-optional"></select>
+                </label>
+                <label>
+                  <span data-i18n="lbl_password">گذرواژه اصلی</span>
+                  <input type="password" name="password" required />
+                </label>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btn-list-snaps" class="btn btn-outline" data-i18n="btn_list_snaps">لیست Snapshotها</button>
+                <button type="button" id="btn-verify-snap" class="btn btn-outline" data-i18n="btn_verify">بررسی سلامت (Verify)</button>
+                <button type="submit" class="btn btn-success" data-i18n="btn_restore">بازیابی کامل</button>
+              </div>
+            </form>
+            <div id="snap-list" class="snap-list"></div>
+            <div id="prog-restore" class="progress-box hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: PQC IDENTITIES & CLOUD -->
+      <section id="tab-identities" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h2 data-i18n="id_gen_title">تولید هویت پساکوانتومی جدید (ML-KEM-1024 + ML-DSA-87)</h2>
+            <form id="form-keygen" class="form">
+              <label>
+                <span data-i18n="lbl_id_name">نام هویت (مثلاً main-vault)</span>
+                <input type="text" name="name" required placeholder="main-vault" />
+              </label>
+              <label>
+                <span data-i18n="lbl_id_pwd">گذرواژه محافظ کلید خصوصی (حداقل ۸ کاراکتر)</span>
+                <input type="password" name="password" minlength="8" required />
+              </label>
+              <button type="submit" class="btn btn-primary" data-i18n="btn_keygen">تولید جفت‌کلید پساکوانتومی</button>
+            </form>
+            <h3 style="margin-top:1.5rem" data-i18n="id_list_title">هویت‌های موجود</h3>
+            <div id="identities-list" class="list-box"></div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="gd_title">ویزارد اتصال امن Google Drive (رمزنگاری‌شده)</h2>
+            <p class="muted" data-i18n="gd_hint">
+              محتوای فایل credentials.json کنسول گوگل خود را اینجا وارد کنید. توکن‌ها هرگز به‌صورت متنی ذخیره نمی‌شوند و با Argon2id + AEAD در فایل .obscred قفل می‌شوند.
+            </p>
+            <form id="form-gdrive" class="form">
+              <label>
+                <span data-i18n="lbl_gd_prof">نام پروفایل (مثلاً personal-drive)</span>
+                <input type="text" name="profile_name" required placeholder="personal-drive" />
+              </label>
+              <label>
+                <span data-i18n="lbl_gd_json">محتوای JSON فایل credentials.json</span>
+                <textarea name="client_config_json" rows="5" required placeholder='{"installed": {"client_id": "..."}}'></textarea>
+              </label>
+              <label>
+                <span data-i18n="lbl_gd_pwd">گذرواژه رمزنگاری اعتبارنامه</span>
+                <input type="password" name="password" required />
+              </label>
+              <label class="chk">
+                <input type="checkbox" name="run_oauth" />
+                <span data-i18n="chk_run_oauth">اجرای فوری OAuth محلی در مرورگر</span>
+              </label>
+              <button type="submit" class="btn btn-primary" data-i18n="btn_save_gd">ذخیره رمزنگاری‌شده پروفایل</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: SETTINGS & ALGORITHMS -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="card">
+          <h2 data-i18n="cfg_pipeline_title">چیدمان لایه‌های رمزنگاری (افزودن / حذف / تغییر ترتیب)</h2>
+          <p class="muted" data-i18n="cfg_pipeline_hint">
+            ترتیب لایه‌ها از بالا به پایین هنگام رمزنگاری اعمال و هنگام رمزگشایی به‌صورت معکوس باز می‌شوند.
+          </p>
+          <div id="pipeline-editor" class="pipeline-editor"></div>
+        </div>
+
+        <div class="card">
+          <h2 data-i18n="cfg_params_title">تنظیمات Argon2id، چانک‌بندی و قفل خودکار</h2>
+          <form id="form-config" class="form">
+            <div class="row-3">
+              <label>
+                <span data-i18n="lbl_argon_mem">حافظه Argon2id (KiB)</span>
+                <input type="number" name="memory_cost_kib" min="16384" step="16384" />
+              </label>
+              <label>
+                <span data-i18n="lbl_argon_time">تعداد دور (Time Cost)</span>
+                <input type="number" name="time_cost" min="1" max="20" />
+              </label>
+              <label>
+                <span data-i18n="lbl_argon_par">تردهای موازی</span>
+                <input type="number" name="parallelism" min="1" max="16" />
+              </label>
+            </div>
+            <div class="row-3">
+              <label>
+                <span data-i18n="lbl_comp">فشرده‌سازی</span>
+                <select name="compression">
+                  <option value="zlib">zlib</option>
+                  <option value="none">none</option>
+                </select>
+              </label>
+              <label>
+                <span data-i18n="lbl_pad_blk">بلاک Padding (بایت)</span>
+                <input type="number" name="padding_block_size" min="1024" step="1024" />
+              </label>
+              <label>
+                <span data-i18n="lbl_autolock">قفل خودکار RAM (دقیقه)</span>
+                <input type="number" name="auto_lock_minutes" min="1" max="120" />
+              </label>
+            </div>
+            <button type="submit" class="btn btn-primary" data-i18n="btn_save_cfg">ذخیره تنظیمات در config.yaml</button>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

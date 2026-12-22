@@ -1,44 +1,48 @@
+import hashlib
+import hmac
+
 from Cryptodome.Cipher import AES, ChaCha20_Poly1305
+from Cryptodome.Hash import SHA512
+from Cryptodome.Protocol.KDF import HKDF
 from Cryptodome.Random import get_random_bytes
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCMSIV
+
 from obsidian.crypto.interfaces import ICryptoEngine
+
 
 class AesGcmEngine(ICryptoEngine):
     """
-    Implementation of AES-256 in GCM (Galois/Counter Mode).
-    Features:
-    - Confidentiality (Encryption)
-    - Authenticity (Integrity Check via Tag)
-    - 256-bit Key Strength
+    AES-256-GCM (NIST FIPS 197 / SP 800-38D).
+    Hardware-accelerated AEAD cipher with 256-bit key and 96-bit nonce.
     """
-    
+
     @property
     def algorithm_name(self) -> str:
         return "AES-256-GCM"
 
-    def encrypt(self, data: bytes, key: bytes) -> bytes:
-        # 1. Validate Key Size (Must be 32 bytes for AES-256)
+    @property
+    def standard(self) -> str:
+        return "NIST FIPS 197 / SP 800-38D"
+
+    @property
+    def description(self) -> str:
+        return "AES-256 in Galois/Counter Mode (AEAD, 96-bit nonce, 128-bit tag)."
+
+    def encrypt(self, data: bytes, key: bytes, aad: bytes = b"") -> bytes:
         if len(key) != 32:
-            raise ValueError("AES-256 requires a 32-byte key.")
+            raise ValueError("AES-256-GCM requires a 32-byte key.")
 
-        # 2. Create Cipher Object
-
-        nonce = get_random_bytes(12)  # 96-bit nonce is recommended for GCM
+        nonce = get_random_bytes(12)
         cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
-
-        # 3. Encrypt and Sign (Digest)
+        if aad:
+            cipher.update(aad)
         ciphertext, tag = cipher.encrypt_and_digest(data)
-
-        # 4. Return bundled data: Nonce + Tag + Ciphertext
-
         return nonce + tag + ciphertext
 
-    def decrypt(self, encrypted_data: bytes, key: bytes) -> bytes:
+    def decrypt(self, encrypted_data: bytes, key: bytes, aad: bytes = b"") -> bytes:
         if len(key) != 32:
-            raise ValueError("AES-256 requires a 32-byte key.")
-        
-        # Unpack the bundle
-        # GCM Nonce = 12 bytes
-        # GCM Tag = 16 bytes
+            raise ValueError("AES-256-GCM requires a 32-byte key.")
         if len(encrypted_data) < 28:
             raise ValueError("Data too short to be AES-GCM encrypted.")
 
@@ -46,60 +50,192 @@ class AesGcmEngine(ICryptoEngine):
         tag = encrypted_data[12:28]
         ciphertext = encrypted_data[28:]
 
-        # Create Cipher for Decryption
         cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
-
-        # Decrypt and Verify
+        if aad:
+            cipher.update(aad)
         try:
-            plaintext = cipher.decrypt_and_verify(ciphertext, tag)
-            return plaintext
+            return cipher.decrypt_and_verify(ciphertext, tag)
         except ValueError:
-            # This error means either the key is wrong or the file has been tampered with.
-            raise ValueError("Decryption failed: Integrity check error or wrong key.")
+            raise ValueError("AES-256-GCM decryption failed: integrity error or wrong key.")
 
 
 class ChaCha20Poly1305Engine(ICryptoEngine):
     """
-    Implementation of ChaCha20-Poly1305.
-    Features:
-    - High speed stream cipher (ARX design).
-    - Immunized against timing attacks.
-    - Full Authenticated Encryption (AEAD).
+    ChaCha20-Poly1305 (RFC 8439).
+    ARX stream cipher immune to cache-timing attacks with full AEAD.
     """
 
     @property
     def algorithm_name(self) -> str:
         return "ChaCha20-Poly1305"
 
-    def encrypt(self, data: bytes, key: bytes) -> bytes:
-        if len(key) != 32:
-            raise ValueError("ChaCha20 requires a 32-byte key.")
+    @property
+    def standard(self) -> str:
+        return "IETF RFC 8439"
 
-        # ChaCha20 Nonce is usually 12 bytes (96 bits) or 8 bytes.
-        # PyCryptodome default is 8, but 12 is allowed and standard in RFC 8439.
+    @property
+    def description(self) -> str:
+        return "ChaCha20-Poly1305 ARX AEAD cipher (96-bit nonce, 128-bit Poly1305 tag)."
+
+    def encrypt(self, data: bytes, key: bytes, aad: bytes = b"") -> bytes:
+        if len(key) != 32:
+            raise ValueError("ChaCha20-Poly1305 requires a 32-byte key.")
+
         nonce = get_random_bytes(12)
         cipher = ChaCha20_Poly1305.new(key=key, nonce=nonce)
-
+        if aad:
+            cipher.update(aad)
         ciphertext, tag = cipher.encrypt_and_digest(data)
-
-        # Structure: Nonce (12) + Tag (16) + Ciphertext
         return nonce + tag + ciphertext
 
-    def decrypt(self, encrypted_data: bytes, key: bytes) -> bytes:
+    def decrypt(self, encrypted_data: bytes, key: bytes, aad: bytes = b"") -> bytes:
         if len(key) != 32:
-            raise ValueError("ChaCha20 requires a 32-byte key.")
-
-        if len(encrypted_data) < 28: # 12 + 16
-            raise ValueError("Data too short.")
+            raise ValueError("ChaCha20-Poly1305 requires a 32-byte key.")
+        if len(encrypted_data) < 28:
+            raise ValueError("Data too short to be ChaCha20-Poly1305 encrypted.")
 
         nonce = encrypted_data[:12]
         tag = encrypted_data[12:28]
         ciphertext = encrypted_data[28:]
 
         cipher = ChaCha20_Poly1305.new(key=key, nonce=nonce)
-
+        if aad:
+            cipher.update(aad)
         try:
-            plaintext = cipher.decrypt_and_verify(ciphertext, tag)
-            return plaintext
+            return cipher.decrypt_and_verify(ciphertext, tag)
         except ValueError:
-            raise ValueError("ChaCha20 Decryption failed: Integrity check error.")
+            raise ValueError("ChaCha20-Poly1305 decryption failed: integrity error or wrong key.")
+
+
+from cryptography.hazmat.primitives import padding as sym_padding
+
+
+class CamelliaCtrHmacEngine(ICryptoEngine):
+    """
+    Camellia-256-CBC + PKCS7 + HMAC-SHA512-256 (Encrypt-then-MAC).
+    ISO/IEC 18033-3, NESSIE & CRYPTREC vetted Feistel block cipher providing
+    true structural diversity alongside AES (SPN) and ChaCha20 (ARX).
+    """
+
+    @property
+    def algorithm_name(self) -> str:
+        return "Camellia-256-CBC-HMAC"
+
+    @property
+    def standard(self) -> str:
+        return "ISO/IEC 18033-3 / RFC 2104"
+
+    @property
+    def description(self) -> str:
+        return "Camellia-256-CBC with Encrypt-then-MAC HMAC-SHA512 (independent Feistel design)."
+
+    @staticmethod
+    def _split_subkeys(master_key: bytes, iv: bytes) -> tuple[bytes, bytes]:
+        enc_key = HKDF(
+            master=master_key,
+            key_len=32,
+            salt=iv,
+            hashmod=SHA512,
+            context=b"obsidian-camellia256-cbc-enc",
+        )
+        mac_key = HKDF(
+            master=master_key,
+            key_len=32,
+            salt=iv,
+            hashmod=SHA512,
+            context=b"obsidian-camellia256-cbc-mac",
+        )
+        return enc_key, mac_key
+
+    def encrypt(self, data: bytes, key: bytes, aad: bytes = b"") -> bytes:
+        if len(key) != 32:
+            raise ValueError("Camellia-256-CBC-HMAC requires a 32-byte key.")
+
+        iv = get_random_bytes(16)
+        enc_key, mac_key = self._split_subkeys(key, iv)
+
+        padder = sym_padding.PKCS7(128).padder()
+        padded = padder.update(data) + padder.finalize()
+
+        cipher = Cipher(algorithms.Camellia(enc_key), modes.CBC(iv))
+        encryptor = cipher.encryptor()
+        ciphertext = encryptor.update(padded) + encryptor.finalize()
+
+        mac = hmac.new(mac_key, digestmod=hashlib.sha512)
+        mac.update(iv)
+        mac.update(len(aad).to_bytes(8, "big"))
+        mac.update(aad)
+        mac.update(ciphertext)
+        tag = mac.digest()[:32]
+
+        return iv + tag + ciphertext
+
+    def decrypt(self, encrypted_data: bytes, key: bytes, aad: bytes = b"") -> bytes:
+        if len(key) != 32:
+            raise ValueError("Camellia-256-CBC-HMAC requires a 32-byte key.")
+        if len(encrypted_data) < 48:  # 16 IV + 32 Tag
+            raise ValueError("Data too short to be Camellia-256-CBC-HMAC encrypted.")
+
+        iv = encrypted_data[:16]
+        tag = encrypted_data[16:48]
+        ciphertext = encrypted_data[48:]
+
+        enc_key, mac_key = self._split_subkeys(key, iv)
+
+        mac = hmac.new(mac_key, digestmod=hashlib.sha512)
+        mac.update(iv)
+        mac.update(len(aad).to_bytes(8, "big"))
+        mac.update(aad)
+        mac.update(ciphertext)
+        expected_tag = mac.digest()[:32]
+
+        if not hmac.compare_digest(tag, expected_tag):
+            raise ValueError("Camellia-256-CBC-HMAC decryption failed: integrity error or wrong key.")
+
+        cipher = Cipher(algorithms.Camellia(enc_key), modes.CBC(iv))
+        decryptor = cipher.decryptor()
+        padded = decryptor.update(ciphertext) + decryptor.finalize()
+        unpadder = sym_padding.PKCS7(128).unpadder()
+        return unpadder.update(padded) + unpadder.finalize()
+
+
+class AesGcmSivEngine(ICryptoEngine):
+    """
+    AES-256-GCM-SIV (RFC 8452).
+    Nonce-misuse-resistant authenticated encryption.
+    """
+
+    @property
+    def algorithm_name(self) -> str:
+        return "AES-256-GCM-SIV"
+
+    @property
+    def standard(self) -> str:
+        return "IETF RFC 8452"
+
+    @property
+    def description(self) -> str:
+        return "AES-256-GCM-SIV nonce-misuse-resistant AEAD cipher."
+
+    def encrypt(self, data: bytes, key: bytes, aad: bytes = b"") -> bytes:
+        if len(key) != 32:
+            raise ValueError("AES-256-GCM-SIV requires a 32-byte key.")
+
+        nonce = get_random_bytes(12)
+        aead = AESGCMSIV(key)
+        ct_and_tag = aead.encrypt(nonce, data, aad or None)
+        return nonce + ct_and_tag
+
+    def decrypt(self, encrypted_data: bytes, key: bytes, aad: bytes = b"") -> bytes:
+        if len(key) != 32:
+            raise ValueError("AES-256-GCM-SIV requires a 32-byte key.")
+        if len(encrypted_data) < 28:
+            raise ValueError("Data too short to be AES-256-GCM-SIV encrypted.")
+
+        nonce = encrypted_data[:12]
+        ct_and_tag = encrypted_data[12:]
+        aead = AESGCMSIV(key)
+        try:
+            return aead.decrypt(nonce, ct_and_tag, aad or None)
+        except Exception:
+            raise ValueError("AES-256-GCM-SIV decryption failed: integrity error or wrong key.")
