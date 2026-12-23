@@ -1,10 +1,12 @@
 import hashlib
 import hmac
+from typing import cast
 
 from Cryptodome.Cipher import AES, ChaCha20_Poly1305
 from Cryptodome.Hash import SHA512
 from Cryptodome.Protocol.KDF import HKDF
 from Cryptodome.Random import get_random_bytes
+from cryptography.hazmat.primitives import padding as sym_padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCMSIV
 
@@ -55,8 +57,10 @@ class AesGcmEngine(ICryptoEngine):
             cipher.update(aad)
         try:
             return cipher.decrypt_and_verify(ciphertext, tag)
-        except ValueError:
-            raise ValueError("AES-256-GCM decryption failed: integrity error or wrong key.")
+        except ValueError as exc:
+            raise ValueError(
+                "AES-256-GCM decryption failed: integrity error or wrong key."
+            ) from exc
 
 
 class ChaCha20Poly1305Engine(ICryptoEngine):
@@ -103,14 +107,13 @@ class ChaCha20Poly1305Engine(ICryptoEngine):
             cipher.update(aad)
         try:
             return cipher.decrypt_and_verify(ciphertext, tag)
-        except ValueError:
-            raise ValueError("ChaCha20-Poly1305 decryption failed: integrity error or wrong key.")
+        except ValueError as exc:
+            raise ValueError(
+                "ChaCha20-Poly1305 decryption failed: integrity error or wrong key."
+            ) from exc
 
 
-from cryptography.hazmat.primitives import padding as sym_padding
-
-
-class CamelliaCtrHmacEngine(ICryptoEngine):
+class CamelliaCbcHmacEngine(ICryptoEngine):
     """
     Camellia-256-CBC + PKCS7 + HMAC-SHA512-256 (Encrypt-then-MAC).
     ISO/IEC 18033-3, NESSIE & CRYPTREC vetted Feistel block cipher providing
@@ -131,19 +134,25 @@ class CamelliaCtrHmacEngine(ICryptoEngine):
 
     @staticmethod
     def _split_subkeys(master_key: bytes, iv: bytes) -> tuple[bytes, bytes]:
-        enc_key = HKDF(
-            master=master_key,
-            key_len=32,
-            salt=iv,
-            hashmod=SHA512,
-            context=b"obsidian-camellia256-cbc-enc",
+        enc_key = cast(
+            bytes,
+            HKDF(
+                master=master_key,
+                key_len=32,
+                salt=iv,
+                hashmod=SHA512,
+                context=b"obsidian-camellia256-cbc-enc",
+            ),
         )
-        mac_key = HKDF(
-            master=master_key,
-            key_len=32,
-            salt=iv,
-            hashmod=SHA512,
-            context=b"obsidian-camellia256-cbc-mac",
+        mac_key = cast(
+            bytes,
+            HKDF(
+                master=master_key,
+                key_len=32,
+                salt=iv,
+                hashmod=SHA512,
+                context=b"obsidian-camellia256-cbc-mac",
+            ),
         )
         return enc_key, mac_key
 
@@ -190,20 +199,35 @@ class CamelliaCtrHmacEngine(ICryptoEngine):
         expected_tag = mac.digest()[:32]
 
         if not hmac.compare_digest(tag, expected_tag):
-            raise ValueError("Camellia-256-CBC-HMAC decryption failed: integrity error or wrong key.")
+            raise ValueError(
+                "Camellia-256-CBC-HMAC decryption failed: integrity error or wrong key."
+            )
 
         cipher = Cipher(algorithms.Camellia(enc_key), modes.CBC(iv))
         decryptor = cipher.decryptor()
         padded = decryptor.update(ciphertext) + decryptor.finalize()
         unpadder = sym_padding.PKCS7(128).unpadder()
-        return unpadder.update(padded) + unpadder.finalize()
+        try:
+            return unpadder.update(padded) + unpadder.finalize()
+        except ValueError as exc:
+            raise ValueError(
+                "Camellia-256-CBC-HMAC decryption failed: invalid padding."
+            ) from exc
+
+
+# Backward-compatible alias for legacy imports
+CamelliaCtrHmacEngine = CamelliaCbcHmacEngine
 
 
 class AesGcmSivEngine(ICryptoEngine):
     """
     AES-256-GCM-SIV (RFC 8452).
     Nonce-misuse-resistant authenticated encryption.
+    Uses a 1-byte non-empty framing prefix so 0-byte plaintexts are supported cleanly
+    across all cryptography/OpenSSL versions.
     """
+
+    _FRAME_PREFIX = b"\x01"
 
     @property
     def algorithm_name(self) -> str:
@@ -223,19 +247,26 @@ class AesGcmSivEngine(ICryptoEngine):
 
         nonce = get_random_bytes(12)
         aead = AESGCMSIV(key)
-        ct_and_tag = aead.encrypt(nonce, data, aad or None)
+        framed = self._FRAME_PREFIX + data
+        ct_and_tag = aead.encrypt(nonce, framed, aad or None)
         return nonce + ct_and_tag
 
     def decrypt(self, encrypted_data: bytes, key: bytes, aad: bytes = b"") -> bytes:
         if len(key) != 32:
             raise ValueError("AES-256-GCM-SIV requires a 32-byte key.")
-        if len(encrypted_data) < 28:
+        if len(encrypted_data) < 29:  # 12 nonce + 16 tag + 1 frame prefix
             raise ValueError("Data too short to be AES-256-GCM-SIV encrypted.")
 
         nonce = encrypted_data[:12]
         ct_and_tag = encrypted_data[12:]
         aead = AESGCMSIV(key)
         try:
-            return aead.decrypt(nonce, ct_and_tag, aad or None)
-        except Exception:
-            raise ValueError("AES-256-GCM-SIV decryption failed: integrity error or wrong key.")
+            framed = aead.decrypt(nonce, ct_and_tag, aad or None)
+        except Exception as exc:
+            raise ValueError(
+                "AES-256-GCM-SIV decryption failed: integrity error or wrong key."
+            ) from exc
+
+        if not framed.startswith(self._FRAME_PREFIX):
+            raise ValueError("AES-256-GCM-SIV decryption failed: invalid frame marker.")
+        return framed[1:]

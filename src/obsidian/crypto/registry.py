@@ -3,7 +3,7 @@ from typing import Dict, List, Type
 from obsidian.crypto.engines import (
     AesGcmEngine,
     AesGcmSivEngine,
-    CamelliaCtrHmacEngine,
+    CamelliaCbcHmacEngine,
     ChaCha20Poly1305Engine,
 )
 from obsidian.crypto.interfaces import ICryptoEngine
@@ -23,7 +23,7 @@ class AlgorithmRegistry:
         for engine_cls in (
             ChaCha20Poly1305Engine,
             AesGcmEngine,
-            CamelliaCtrHmacEngine,
+            CamelliaCbcHmacEngine,
             AesGcmSivEngine,
         ):
             self.register(engine_cls)

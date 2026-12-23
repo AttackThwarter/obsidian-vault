@@ -1,11 +1,11 @@
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
-import os
 import secrets
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -25,6 +25,12 @@ from obsidian.storage.local import LocalStorageBackend
 from obsidian.utils.io_streams import FileStreamer
 
 STANDALONE_MAGIC = b"OBSIDIAN2"
+MAX_STANDALONE_HEADER_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_STANDALONE_CHUNK_BYTES = 256 * 1024 * 1024  # 256 MiB
+VALID_MODES = ("hybrid_pqc", "password_only")
+VALID_SNAPSHOT_MODES = ("full", "incremental")
+VALID_COMPRESSIONS = ("zlib", "none")
+
 ProgressCallback = Callable[[str, int, int], None]
 
 
@@ -80,6 +86,60 @@ class ObsidianProcessor:
         self.registry = registry or default_registry
 
     @staticmethod
+    def _validate_options(opts: BackupOptions) -> None:
+        if opts.mode not in VALID_MODES:
+            raise ValueError(
+                f"Unsupported encryption mode '{opts.mode}'. Expected one of {VALID_MODES}."
+            )
+        if opts.snapshot_mode not in VALID_SNAPSHOT_MODES:
+            raise ValueError(
+                f"Unsupported snapshot_mode '{opts.snapshot_mode}'. "
+                f"Expected one of {VALID_SNAPSHOT_MODES}."
+            )
+        if opts.compression not in VALID_COMPRESSIONS:
+            raise ValueError(
+                f"Unsupported compression '{opts.compression}'. "
+                f"Expected one of {VALID_COMPRESSIONS}."
+            )
+
+    @staticmethod
+    def _validate_root_name(root_name: str) -> str:
+        if (
+            not root_name
+            or root_name in (".", "..")
+            or "/" in root_name
+            or "\\" in root_name
+            or "\x00" in root_name
+            or ":" in root_name
+        ):
+            raise ValueError(f"SECURITY ALERT: Invalid root_name in manifest: {root_name!r}")
+        return root_name
+
+    @staticmethod
+    def _safe_join(base_dir: Path, rel_path: str) -> Path:
+        if not rel_path or "\x00" in rel_path:
+            raise ValueError(f"SECURITY ALERT: Invalid empty/null rel_path: {rel_path!r}")
+        normalized = rel_path.replace("\\", "/")
+        if normalized.startswith("/") or Path(normalized).is_absolute():
+            raise ValueError(
+                f"SECURITY ALERT: Absolute path blocked in manifest: {rel_path!r}"
+            )
+        parts = normalized.split("/")
+        if any(p in ("..", "") for p in parts) or (parts and ":" in parts[0]):
+            raise ValueError(
+                f"SECURITY ALERT: Path traversal blocked in manifest: {rel_path!r}"
+            )
+        resolved_base = base_dir.resolve()
+        target = (resolved_base / Path(*parts)).resolve()
+        try:
+            target.relative_to(resolved_base)
+        except ValueError as exc:
+            raise ValueError(
+                f"SECURITY ALERT: Path traversal escape blocked for '{rel_path}'"
+            ) from exc
+        return target
+
+    @staticmethod
     def _sha256_file(path: Path) -> str:
         hasher = hashlib.sha256()
         with open(path, "rb") as f:
@@ -102,17 +162,27 @@ class ObsidianProcessor:
         return hmac.new(hmac_key, payload, hashlib.sha512).hexdigest()
 
     @staticmethod
-    def _encrypt_manifest(manifest_dict: Dict[str, Any], manifest_key: bytes, aad: bytes) -> str:
+    def _encrypt_manifest(
+        manifest_dict: Dict[str, Any],
+        chacha_key: bytes,
+        aes_key: bytes,
+        aad: bytes,
+    ) -> str:
         raw = json.dumps(manifest_dict, separators=(",", ":")).encode("utf-8")
-        step1 = ChaCha20Poly1305Engine().encrypt(raw, manifest_key, aad=aad)
-        step2 = AesGcmEngine().encrypt(step1, manifest_key, aad=aad)
+        step1 = ChaCha20Poly1305Engine().encrypt(raw, chacha_key, aad=aad)
+        step2 = AesGcmEngine().encrypt(step1, aes_key, aad=aad)
         return base64.b64encode(step2).decode("ascii")
 
     @staticmethod
-    def _decrypt_manifest(encrypted_b64: str, manifest_key: bytes, aad: bytes) -> Dict[str, Any]:
+    def _decrypt_manifest(
+        encrypted_b64: str,
+        chacha_key: bytes,
+        aes_key: bytes,
+        aad: bytes,
+    ) -> Dict[str, Any]:
         blob = base64.b64decode(encrypted_b64)
-        step1 = AesGcmEngine().decrypt(blob, manifest_key, aad=aad)
-        raw = ChaCha20Poly1305Engine().decrypt(step1, manifest_key, aad=aad)
+        step1 = AesGcmEngine().decrypt(blob, aes_key, aad=aad)
+        raw = ChaCha20Poly1305Engine().decrypt(step1, chacha_key, aad=aad)
         return dict(json.loads(raw.decode("utf-8")))
 
     def _derive_keys_for_header(
@@ -121,7 +191,10 @@ class ObsidianProcessor:
         password: Optional[SecureBuffer],
         private_identity: Optional[UnlockedPrivateIdentity],
     ) -> Tuple[PipelineKeyBundle, Optional[SecureBuffer]]:
-        mode = header["mode"]
+        mode = header.get("mode")
+        if mode not in VALID_MODES:
+            raise ValueError(f"Unsupported vault header mode: {mode!r}")
+
         salt = bytes.fromhex(header["kdf_salt_hex"])
         kdf_params = header["kdf_params"]
         pipeline = list(header["pipeline"])
@@ -130,7 +203,8 @@ class ObsidianProcessor:
         if mode == "hybrid_pqc":
             if private_identity is None:
                 raise ValueError(
-                    "This vault/file uses Hybrid Post-Quantum encryption; an unlocked private identity (.obskey) is required."
+                    "This vault/file uses Hybrid Post-Quantum encryption; "
+                    "an unlocked private identity (.obskey) is required."
                 )
             kem_ct = base64.b64decode(header["pqc_kem_ciphertext_b64"])
             pqc_ss = PostQuantumEngine.decapsulate(private_identity, kem_ct)
@@ -154,26 +228,66 @@ class ObsidianProcessor:
         if header.get("format") != "obsidian-vault-v2":
             raise ValueError(f"Unsupported vault header format: {header.get('format')}")
 
-        # Verify ML-DSA-87 signature first if present and public key available
+        # Enforce PQC ML-DSA-87 signature verification (prevents signature stripping)
+        sig_algo = header.get("pqc_sig_algorithm")
         sig_b64 = header.get("pqc_signature_b64")
         verify_pub = public_identity or (private_identity.public if private_identity else None)
-        if sig_b64 and verify_pub is not None:
+
+        if sig_algo is not None and not sig_b64:
+            raise ValueError(
+                "SECURITY ALERT: Header declares a PQC signature algorithm but "
+                "pqc_signature_b64 is missing (possible signature stripping attack)!"
+            )
+        if public_identity is not None and not sig_b64:
+            raise ValueError(
+                "SECURITY ALERT: A public identity was provided for signature verification, "
+                "but pqc_signature_b64 is missing from the header!"
+            )
+        if sig_b64:
+            if verify_pub is None:
+                raise ValueError(
+                    "SECURITY ALERT: Header is PQC-signed; a public or private identity "
+                    "is required to verify the ML-DSA-87 signature."
+                )
+            claimed_fp = header.get("pqc_identity_fingerprint")
+            if claimed_fp is not None and not hmac.compare_digest(
+                str(claimed_fp), verify_pub.fingerprint
+            ):
+                raise ValueError(
+                    "SECURITY ALERT: Header identity fingerprint does not match verifying identity!"
+                )
             sig_bytes = base64.b64decode(sig_b64)
             canonical = self._canonical_header_bytes(header)
             if not PostQuantumEngine.verify(verify_pub, canonical, sig_bytes):
-                raise ValueError("SECURITY ALERT: Post-Quantum ML-DSA-87 header signature invalid!")
+                raise ValueError(
+                    "SECURITY ALERT: Post-Quantum ML-DSA-87 header signature invalid!"
+                )
 
         bundle, pqc_ss = self._derive_keys_for_header(header, password, private_identity)
         try:
-            assert bundle.header_hmac_key is not None
-            assert bundle.manifest_key is not None
+            if bundle.header_hmac_key is None:
+                raise RuntimeError("Derived key bundle is missing header_hmac_key.")
             expected_hmac = self._compute_header_hmac(header, bundle.header_hmac_key.value)
             if not hmac.compare_digest(expected_hmac, str(header.get("header_hmac_hex", ""))):
-                raise ValueError("SECURITY ALERT: Header HMAC verification failed (wrong password/key or tampered header).")
+                raise ValueError(
+                    "SECURITY ALERT: Header HMAC verification failed "
+                    "(wrong password/key or tampered header)."
+                )
 
             aad = f"obsidian-manifest-v2:{header['snapshot_id']}".encode("utf-8")
+            if header.get("manifest_kdf_version", 1) >= 2:
+                if bundle.manifest_chacha_key is None or bundle.manifest_aes_key is None:
+                    raise RuntimeError("Derived key bundle is missing split manifest keys.")
+                chacha_key = bundle.manifest_chacha_key.value
+                aes_key = bundle.manifest_aes_key.value
+            else:
+                if bundle.manifest_key is None:
+                    raise RuntimeError("Derived key bundle is missing legacy manifest_key.")
+                chacha_key = bundle.manifest_key.value
+                aes_key = bundle.manifest_key.value
+
             manifest = self._decrypt_manifest(
-                header["encrypted_manifest_b64"], bundle.manifest_key.value, aad=aad
+                header["encrypted_manifest_b64"], chacha_key, aes_key, aad=aad
             )
             return manifest, bundle, pqc_ss
         except Exception:
@@ -231,19 +345,25 @@ class ObsidianProcessor:
         progress: Optional[ProgressCallback] = None,
     ) -> SnapshotSummary:
         opts = options or BackupOptions()
+        self._validate_options(opts)
         engines = self.registry.build_pipeline(opts.pipeline)
 
         if opts.mode == "hybrid_pqc":
-            pub_for_kem = public_identity or (private_identity.public if private_identity else None)
+            pub_for_kem = public_identity or (
+                private_identity.public if private_identity else None
+            )
             if pub_for_kem is None:
-                raise ValueError("Hybrid PQC mode requires a PublicIdentity or UnlockedPrivateIdentity.")
+                raise ValueError(
+                    "Hybrid PQC mode requires a PublicIdentity or UnlockedPrivateIdentity."
+                )
         else:
             pub_for_kem = None
             if password is None:
                 raise ValueError("Password-only mode requires a password SecureBuffer.")
 
         source_type, root_name, scanned = FileStreamer.scan_source(source_path)
-        snapshot_id = f"{int(time.time())}_{secrets.token_hex(4)}"
+        self._validate_root_name(root_name)
+        snapshot_id = f"{time.time_ns() // 1_000}_{secrets.token_hex(4)}"
 
         # Optional incremental lookup from most recent snapshot
         parent_snapshot_id: Optional[str] = None
@@ -307,7 +427,12 @@ class ObsidianProcessor:
                 for rel_path, abs_path, is_dir in scanned:
                     if is_dir:
                         manifest_entries.append(
-                            {"rel_path": rel_path, "is_dir": True, "original_size": 0, "chunks": []}
+                            {
+                                "rel_path": rel_path,
+                                "is_dir": True,
+                                "original_size": 0,
+                                "chunks": [],
+                            }
                         )
                         continue
 
@@ -348,7 +473,9 @@ class ObsidianProcessor:
                             payload = FileStreamer.pad_chunk(payload, opts.padding_block_size)
 
                         blob_key = f"blobs/{secrets.token_hex(16)}.obs"
-                        aad = f"obsidian-chunk-v2:{snapshot_id}:{blob_key}:{chunk_index}".encode("utf-8")
+                        aad = (
+                            f"obsidian-chunk-v2:{snapshot_id}:{blob_key}:{chunk_index}"
+                        ).encode("utf-8")
 
                         current_data = payload
                         for engine, kbuf in zip(engines, keys.layer_keys):
@@ -393,22 +520,34 @@ class ObsidianProcessor:
                     "entries": manifest_entries,
                 }
 
-                assert keys.manifest_key is not None
-                assert keys.header_hmac_key is not None
+                if (
+                    keys.manifest_chacha_key is None
+                    or keys.manifest_aes_key is None
+                    or keys.header_hmac_key is None
+                ):
+                    raise RuntimeError("Derived key bundle is missing manifest/HMAC keys.")
                 manifest_aad = f"obsidian-manifest-v2:{snapshot_id}".encode("utf-8")
                 enc_manifest_b64 = self._encrypt_manifest(
-                    manifest_dict, keys.manifest_key.value, aad=manifest_aad
+                    manifest_dict,
+                    keys.manifest_chacha_key.value,
+                    keys.manifest_aes_key.value,
+                    aad=manifest_aad,
                 )
 
                 header: Dict[str, Any] = {
                     "format": "obsidian-vault-v2",
+                    "manifest_kdf_version": 2,
                     "snapshot_id": snapshot_id,
                     "mode": opts.mode,
                     "kdf_salt_hex": salt.hex(),
                     "kdf_params": kdf_params,
                     "pipeline": list(opts.pipeline),
-                    "pqc_kem_algorithm": PostQuantumEngine.KEM_ALGORITHM if opts.mode == "hybrid_pqc" else None,
-                    "pqc_sig_algorithm": PostQuantumEngine.SIG_ALGORITHM if private_identity else None,
+                    "pqc_kem_algorithm": (
+                        PostQuantumEngine.KEM_ALGORITHM if opts.mode == "hybrid_pqc" else None
+                    ),
+                    "pqc_sig_algorithm": (
+                        PostQuantumEngine.SIG_ALGORITHM if private_identity else None
+                    ),
                     "pqc_identity_fingerprint": pub_for_kem.fingerprint if pub_for_kem else None,
                     "pqc_kem_ciphertext_b64": kem_ct_b64,
                     "encrypted_manifest_b64": enc_manifest_b64,
@@ -467,7 +606,9 @@ class ObsidianProcessor:
                 raise FileNotFoundError("No snapshots found in storage.")
             target_id = all_ids[-1]
 
-        header_cache: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], PipelineKeyBundle, Optional[SecureBuffer]]] = {}
+        header_cache: Dict[
+            str, Tuple[Dict[str, Any], Dict[str, Any], PipelineKeyBundle, Optional[SecureBuffer]]
+        ] = {}
 
         def _load_snapshot_ctx(sid: str) -> Tuple[Dict[str, Any], Dict[str, Any], PipelineKeyBundle]:
             if sid not in header_cache:
@@ -480,20 +621,20 @@ class ObsidianProcessor:
             return h, m, b
 
         try:
-            header, manifest, _ = _load_snapshot_ctx(target_id)
+            _, manifest, _ = _load_snapshot_ctx(target_id)
             out = Path(output_path).expanduser().resolve()
             source_type = manifest["source_type"]
-            root_name = manifest["root_name"]
+            root_name = self._validate_root_name(str(manifest["root_name"]))
 
             if source_type == "file":
                 if out.exists() and out.is_dir():
-                    final_root = out / root_name
+                    final_root = self._safe_join(out, root_name)
                 else:
                     out.parent.mkdir(parents=True, exist_ok=True)
                     final_root = out
             else:
                 out.mkdir(parents=True, exist_ok=True)
-                final_root = out / root_name
+                final_root = self._safe_join(out, root_name)
                 final_root.mkdir(parents=True, exist_ok=True)
 
             entries = manifest["entries"]
@@ -501,16 +642,21 @@ class ObsidianProcessor:
             restored_files = 0
 
             for entry in entries:
-                rel_path = entry["rel_path"]
+                rel_path = str(entry["rel_path"])
                 if entry.get("is_dir"):
-                    (final_root / rel_path).mkdir(parents=True, exist_ok=True)
+                    safe_dir = self._safe_join(final_root, rel_path)
+                    safe_dir.mkdir(parents=True, exist_ok=True)
                     continue
 
                 restored_files += 1
                 if progress:
                     progress(f"Restoring {rel_path}", restored_files, total_files)
 
-                dest_file = final_root if source_type == "file" else (final_root / rel_path)
+                dest_file = (
+                    final_root
+                    if source_type == "file"
+                    else self._safe_join(final_root, rel_path)
+                )
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
 
                 chunk_owner_sid = entry.get("reused_from_snapshot") or target_id
@@ -530,7 +676,9 @@ class ObsidianProcessor:
                                 f"CORRUPTION DETECTED in blob {blob_key} (chunk {cmeta['index']})!"
                             )
 
-                        aad = f"obsidian-chunk-v2:{chunk_owner_sid}:{blob_key}:{cmeta['index']}".encode("utf-8")
+                        aad = (
+                            f"obsidian-chunk-v2:{chunk_owner_sid}:{blob_key}:{cmeta['index']}"
+                        ).encode("utf-8")
                         current_data = encrypted_data
                         for engine, kbuf in zip(
                             reversed(owner_engines), reversed(owner_keys.layer_keys)
@@ -602,6 +750,7 @@ class ObsidianProcessor:
         zero-knowledge .obsvault container file.
         """
         opts = options or BackupOptions()
+        self._validate_options(opts)
         engines = self.registry.build_pipeline(opts.pipeline)
         pub_for_kem = (
             public_identity or (private_identity.public if private_identity else None)
@@ -613,8 +762,18 @@ class ObsidianProcessor:
         if opts.mode != "hybrid_pqc" and password is None:
             raise ValueError("Password-only mode requires a password SecureBuffer.")
 
-        source_type, root_name, scanned = FileStreamer.scan_source(source_path)
-        snapshot_id = f"standalone_{int(time.time())}_{secrets.token_hex(4)}"
+        src_resolved = Path(source_path).expanduser().resolve()
+        out_path = Path(output_file).expanduser().resolve()
+        if out_path == src_resolved:
+            raise ValueError("Output file cannot be the same as the source path.")
+        if src_resolved.is_dir() and out_path.is_relative_to(src_resolved):
+            raise ValueError(
+                "Output file cannot be located inside the source directory being encrypted."
+            )
+
+        source_type, root_name, scanned = FileStreamer.scan_source(src_resolved)
+        self._validate_root_name(root_name)
+        snapshot_id = f"standalone_{time.time_ns() // 1_000}_{secrets.token_hex(4)}"
         salt = KeyDerivationManager.generate_salt(32)
         kdf_params = {
             "memory_cost_kib": opts.kdf.memory_cost_kib,
@@ -628,7 +787,6 @@ class ObsidianProcessor:
             pqc_ss, kem_ct = PostQuantumEngine.encapsulate(pub_for_kem)
             kem_ct_b64 = base64.b64encode(kem_ct).decode("ascii")
 
-        out_path = Path(output_file).expanduser().resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         chunks_tmp_path = out_path.with_suffix(out_path.suffix + ".chunks.tmp")
 
@@ -650,7 +808,12 @@ class ObsidianProcessor:
                     for rel_path, abs_path, is_dir in scanned:
                         if is_dir:
                             manifest_entries.append(
-                                {"rel_path": rel_path, "is_dir": True, "original_size": 0, "chunks": []}
+                                {
+                                    "rel_path": rel_path,
+                                    "is_dir": True,
+                                    "original_size": 0,
+                                    "chunks": [],
+                                }
                             )
                             continue
                         processed_files += 1
@@ -671,7 +834,9 @@ class ObsidianProcessor:
                                 payload = FileStreamer.pad_chunk(payload, opts.padding_block_size)
 
                             blob_id = secrets.token_hex(16)
-                            aad = f"obsidian-standalone-v2:{snapshot_id}:{blob_id}:{chunk_index}".encode("utf-8")
+                            aad = (
+                                f"obsidian-standalone-v2:{snapshot_id}:{blob_id}:{chunk_index}"
+                            ).encode("utf-8")
                             current_data = payload
                             for engine, kbuf in zip(engines, keys.layer_keys):
                                 current_data = engine.encrypt(current_data, kbuf.value, aad=aad)
@@ -711,22 +876,34 @@ class ObsidianProcessor:
                     "total_original_bytes": total_original_bytes,
                     "entries": manifest_entries,
                 }
-                assert keys.manifest_key is not None
-                assert keys.header_hmac_key is not None
+                if (
+                    keys.manifest_chacha_key is None
+                    or keys.manifest_aes_key is None
+                    or keys.header_hmac_key is None
+                ):
+                    raise RuntimeError("Derived key bundle is missing manifest/HMAC keys.")
                 manifest_aad = f"obsidian-manifest-v2:{snapshot_id}".encode("utf-8")
                 enc_manifest_b64 = self._encrypt_manifest(
-                    manifest_dict, keys.manifest_key.value, aad=manifest_aad
+                    manifest_dict,
+                    keys.manifest_chacha_key.value,
+                    keys.manifest_aes_key.value,
+                    aad=manifest_aad,
                 )
                 header: Dict[str, Any] = {
                     "format": "obsidian-vault-v2",
+                    "manifest_kdf_version": 2,
                     "container": "standalone",
                     "snapshot_id": snapshot_id,
                     "mode": opts.mode,
                     "kdf_salt_hex": salt.hex(),
                     "kdf_params": kdf_params,
                     "pipeline": list(opts.pipeline),
-                    "pqc_kem_algorithm": PostQuantumEngine.KEM_ALGORITHM if opts.mode == "hybrid_pqc" else None,
-                    "pqc_sig_algorithm": PostQuantumEngine.SIG_ALGORITHM if private_identity else None,
+                    "pqc_kem_algorithm": (
+                        PostQuantumEngine.KEM_ALGORITHM if opts.mode == "hybrid_pqc" else None
+                    ),
+                    "pqc_sig_algorithm": (
+                        PostQuantumEngine.SIG_ALGORITHM if private_identity else None
+                    ),
                     "pqc_identity_fingerprint": pub_for_kem.fingerprint if pub_for_kem else None,
                     "pqc_kem_ciphertext_b64": kem_ct_b64,
                     "encrypted_manifest_b64": enc_manifest_b64,
@@ -754,10 +931,11 @@ class ObsidianProcessor:
             if pqc_ss is not None:
                 pqc_ss.close()
             if chunks_tmp_path.exists():
-                chunks_tmp_path.unlink()
+                with contextlib.suppress(OSError):
+                    chunks_tmp_path.unlink()
 
         if opts.shred_source:
-            SecureShredder.shred_path(source_path, passes=opts.shred_passes)
+            SecureShredder.shred_path(src_resolved, passes=opts.shred_passes)
 
         return SnapshotSummary(
             snapshot_id=snapshot_id,
@@ -790,8 +968,19 @@ class ObsidianProcessor:
             magic = f_in.read(len(STANDALONE_MAGIC))
             if magic != STANDALONE_MAGIC:
                 raise ValueError("Invalid file format: missing OBSIDIAN2 magic header.")
-            header_len = int.from_bytes(f_in.read(4), "big")
-            header = json.loads(f_in.read(header_len).decode("utf-8"))
+
+            header_len_bytes = f_in.read(4)
+            if len(header_len_bytes) != 4:
+                raise ValueError("Truncated standalone container header length.")
+            header_len = int.from_bytes(header_len_bytes, "big")
+            if header_len <= 0 or header_len > MAX_STANDALONE_HEADER_BYTES:
+                raise ValueError(
+                    f"SECURITY ALERT: Invalid standalone header size ({header_len} bytes)."
+                )
+            raw_header = f_in.read(header_len)
+            if len(raw_header) != header_len:
+                raise ValueError("Unexpected EOF reading standalone container header.")
+            header = json.loads(raw_header.decode("utf-8"))
 
             manifest, keys, pqc_ss = self._verify_and_decrypt_header(
                 header, password, private_identity, public_identity
@@ -802,18 +991,18 @@ class ObsidianProcessor:
                 compression = manifest.get("compression", "none")
                 padded = bool(manifest.get("enable_padding", False))
                 source_type = manifest["source_type"]
-                root_name = manifest["root_name"]
+                root_name = self._validate_root_name(str(manifest["root_name"]))
 
                 out = Path(output_path).expanduser().resolve()
                 if source_type == "file":
                     if out.exists() and out.is_dir():
-                        final_root = out / root_name
+                        final_root = self._safe_join(out, root_name)
                     else:
                         out.parent.mkdir(parents=True, exist_ok=True)
                         final_root = out
                 else:
                     out.mkdir(parents=True, exist_ok=True)
-                    final_root = out / root_name
+                    final_root = self._safe_join(out, root_name)
                     final_root.mkdir(parents=True, exist_ok=True)
 
                 entries = manifest["entries"]
@@ -821,15 +1010,20 @@ class ObsidianProcessor:
                 restored_files = 0
 
                 for entry in entries:
-                    rel_path = entry["rel_path"]
+                    rel_path = str(entry["rel_path"])
                     if entry.get("is_dir"):
-                        (final_root / rel_path).mkdir(parents=True, exist_ok=True)
+                        safe_dir = self._safe_join(final_root, rel_path)
+                        safe_dir.mkdir(parents=True, exist_ok=True)
                         continue
                     restored_files += 1
                     if progress:
                         progress(f"Decrypting {rel_path}", restored_files, total_files)
 
-                    dest_file = final_root if source_type == "file" else (final_root / rel_path)
+                    dest_file = (
+                        final_root
+                        if source_type == "file"
+                        else self._safe_join(final_root, rel_path)
+                    )
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     hasher = hashlib.sha256()
 
@@ -839,6 +1033,10 @@ class ObsidianProcessor:
                             if len(clen_bytes) != 8:
                                 raise ValueError("Unexpected EOF reading chunk length.")
                             clen = int.from_bytes(clen_bytes, "big")
+                            if clen <= 0 or clen > MAX_STANDALONE_CHUNK_BYTES:
+                                raise ValueError(
+                                    f"SECURITY ALERT: Invalid standalone chunk size ({clen} bytes)."
+                                )
                             encrypted_data = f_in.read(clen)
                             if len(encrypted_data) != clen:
                                 raise ValueError("Unexpected EOF reading encrypted chunk.")
@@ -848,7 +1046,10 @@ class ObsidianProcessor:
                                     f"CORRUPTION DETECTED in standalone chunk {cmeta['index']}!"
                                 )
 
-                            aad = f"obsidian-standalone-v2:{snapshot_id}:{cmeta['blob_id']}:{cmeta['index']}".encode("utf-8")
+                            aad = (
+                                f"obsidian-standalone-v2:{snapshot_id}:"
+                                f"{cmeta['blob_id']}:{cmeta['index']}"
+                            ).encode("utf-8")
                             current_data = encrypted_data
                             for engine, kbuf in zip(
                                 reversed(engines), reversed(keys.layer_keys)
@@ -872,7 +1073,9 @@ class ObsidianProcessor:
     #  Backward-Compatible Wrappers (v1 API)
     # =========================================================================
 
-    def encrypt_file(self, file_path: str, password: SecureBuffer, output_dir: str) -> SnapshotSummary:
+    def encrypt_file(
+        self, file_path: str, password: SecureBuffer, output_dir: str
+    ) -> SnapshotSummary:
         storage = LocalStorageBackend(output_dir)
         return self.backup_to_storage(
             source_path=file_path,

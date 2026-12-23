@@ -7,8 +7,9 @@ from typing import Any, Dict, List, Optional
 from obsidian.core.antiforensics import AirGapViolationError, is_airgapped
 from obsidian.core.config import KdfConfig, get_credentials_dir
 from obsidian.core.memory import SecureBuffer
-from obsidian.crypto.engines import AesGcmEngine, ChaCha20Poly1305Engine
 from obsidian.crypto.kdf import KeyDerivationManager
+from obsidian.crypto.pqc import write_restricted_file
+from obsidian.crypto.registry import default_registry
 from obsidian.storage.interfaces import IStorageBackend, default_storage_registry
 
 GDRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
@@ -17,15 +18,21 @@ GDRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 class EncryptedCredentialVault:
     """
     Encrypts Google Drive OAuth client config & refresh tokens at rest using
-    Argon2id + ChaCha20-Poly1305 -> AES-256-GCM. Plaintext token.json is never saved.
+    Argon2id + ChaCha20-Poly1305 -> AES-256-GCM with 0o600 permissions.
+    Plaintext token.json is never saved.
     """
+
+    DEFAULT_PIPELINE = ["ChaCha20-Poly1305", "AES-256-GCM"]
 
     @staticmethod
     def _vault_path(profile_name: str, cred_dir: Optional[Path] = None) -> Path:
-        safe = "".join(c for c in profile_name if c.isalnum() or c in ("-", "_"))
-        if not safe:
+        stripped = profile_name.strip()
+        if not stripped or "/" in stripped or "\\" in stripped or ".." in stripped:
             raise ValueError("Invalid credential profile name.")
-        base = cred_dir or get_credentials_dir()
+        safe = "".join(c for c in stripped if c.isalnum() or c in ("-", "_"))
+        if safe != stripped or not safe:
+            raise ValueError("Invalid credential profile name.")
+        base = (cred_dir or get_credentials_dir()).resolve()
         base.mkdir(parents=True, exist_ok=True)
         return base / f"{safe}.obscred"
 
@@ -45,8 +52,8 @@ class EncryptedCredentialVault:
             "time_cost": kdf.time_cost,
             "parallelism": kdf.parallelism,
         }
-        engines = [ChaCha20Poly1305Engine(), AesGcmEngine()]
-        pipeline = [e.algorithm_name for e in engines]
+        pipeline = list(cls.DEFAULT_PIPELINE)
+        engines = default_registry.build_pipeline(pipeline)
         aad = f"obsidian-obscred-v2:{profile_name}".encode("utf-8")
 
         raw = json.dumps(payload).encode("utf-8")
@@ -66,7 +73,7 @@ class EncryptedCredentialVault:
             "encrypted_b64": base64.b64encode(encrypted).decode("ascii"),
         }
         out_path = cls._vault_path(profile_name, cred_dir)
-        out_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        write_restricted_file(out_path, json.dumps(doc, indent=2))
         return out_path
 
     @classmethod
@@ -83,15 +90,17 @@ class EncryptedCredentialVault:
         doc = json.loads(path.read_text(encoding="utf-8"))
         salt = bytes.fromhex(doc["kdf_salt_hex"])
         kdf_params = doc["kdf_params"]
-        pipeline = doc["pipeline"]
+        pipeline = list(doc["pipeline"])
         encrypted = base64.b64decode(doc["encrypted_b64"])
 
-        engines = [ChaCha20Poly1305Engine(), AesGcmEngine()]
+        engines = default_registry.build_pipeline(pipeline)
         aad = f"obsidian-obscred-v2:{doc['profile']}".encode("utf-8")
 
         with KeyDerivationManager.derive_pipeline_keys(
             password=password, salt=salt, pipeline=pipeline, kdf_params=kdf_params
         ) as keys:
+            if len(engines) != len(keys.layer_keys):
+                raise ValueError("Credential pipeline engine count does not match derived keys.")
             data = encrypted
             for eng, kbuf in zip(reversed(engines), reversed(keys.layer_keys)):
                 data = eng.decrypt(data, kbuf.value, aad=aad)
@@ -164,9 +173,9 @@ class GoogleDriveStorageBackend(IStorageBackend):
                 f"Google Drive profile '{self.profile_name}' has no authorized OAuth token yet."
             )
 
-        creds = Credentials.from_authorized_user_info(token_info, GDRIVE_SCOPES)
+        creds = Credentials.from_authorized_user_info(token_info, GDRIVE_SCOPES)  # type: ignore[no-untyped-call]
         if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
+            creds.refresh(Request())  # type: ignore[no-untyped-call]
             cred_payload["token"] = json.loads(creds.to_json())
             EncryptedCredentialVault.save_credentials(
                 self.profile_name, cred_payload, self._password_ref, cred_dir=self._cred_dir
@@ -201,11 +210,16 @@ class GoogleDriveStorageBackend(IStorageBackend):
             profile_name, payload, password, cred_dir=cred_dir
         )
 
+    @staticmethod
+    def _escape_drive_query_literal(value: str) -> str:
+        """Escapes backslashes first, then single quotes, for Google Drive v3 query strings."""
+        return value.replace("\\", "\\\\").replace("'", "\\'")
+
     def _ensure_folder(self) -> str:
         if self._folder_id:
             return self._folder_id
         service = self._get_service()
-        safe_name = self.folder_name.replace("'", "\\'")
+        safe_name = self._escape_drive_query_literal(self.folder_name)
         query = (
             f"name = '{safe_name}' and mimeType = 'application/vnd.google-apps.folder' "
             "and trashed = false"
@@ -226,16 +240,16 @@ class GoogleDriveStorageBackend(IStorageBackend):
 
     @staticmethod
     def _encode_key_name(key: str) -> str:
-        return key.lstrip("/").replace("/", "__")
+        return key.lstrip("/").replace("%", "%25").replace("/", "%2F")
 
     @staticmethod
     def _decode_key_name(name: str) -> str:
-        return name.replace("__", "/")
+        return name.replace("%2F", "/").replace("%25", "%")
 
     def _find_file_id(self, key: str) -> Optional[str]:
         service = self._get_service()
         folder_id = self._ensure_folder()
-        encoded = self._encode_key_name(key).replace("'", "\\'")
+        encoded = self._escape_drive_query_literal(self._encode_key_name(key))
         query = f"name = '{encoded}' and '{folder_id}' in parents and trashed = false"
         res = service.files().list(q=query, spaces="drive", fields="files(id, name)").execute()
         files = res.get("files", [])
