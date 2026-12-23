@@ -1,18 +1,37 @@
 import base64
+import contextlib
 import hashlib
+import hmac
 import json
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from types import TracebackType
+from typing import Any, Dict, List, Literal, Optional, Tuple, Type
 
 from dilithium_py.ml_dsa import ML_DSA_87
 from kyber_py.ml_kem import ML_KEM_1024
 
 from obsidian.core.config import KdfConfig, get_identities_dir
 from obsidian.core.memory import SecureBuffer
-from obsidian.crypto.engines import AesGcmEngine, ChaCha20Poly1305Engine
 from obsidian.crypto.kdf import KeyDerivationManager
+from obsidian.crypto.registry import default_registry
+
+
+def write_restricted_file(path: Path, content: str) -> None:
+    """Writes sensitive key/credential material with owner-only (0o600) permissions."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
 
 
 @dataclass
@@ -27,7 +46,7 @@ class PublicIdentity:
     kem_public_key: bytes
     sig_public_key: bytes
 
-    def to_dict(self) -> Dict[str, object]:
+    def to_dict(self) -> Dict[str, Any]:
         return {
             "format": "obsidian-pqc-public-v2",
             "name": self.name,
@@ -40,15 +59,24 @@ class PublicIdentity:
         }
 
     @classmethod
-    def from_dict(cls, data: Dict[str, object]) -> "PublicIdentity":
+    def from_dict(cls, data: Dict[str, Any]) -> "PublicIdentity":
+        kem_pk = base64.b64decode(str(data["kem_public_key_b64"]))
+        sig_pk = base64.b64decode(str(data["sig_public_key_b64"]))
+        claimed_fp = str(data["fingerprint"])
+        computed_fp = PostQuantumEngine.compute_fingerprint(kem_pk, sig_pk)
+        if not hmac.compare_digest(claimed_fp, computed_fp):
+            raise ValueError(
+                "SECURITY ALERT: Public identity fingerprint does not match its public keys!"
+            )
+
         return cls(
             name=str(data["name"]),
-            fingerprint=str(data["fingerprint"]),
-            created_at=float(data["created_at"]),  # type: ignore[arg-type]
+            fingerprint=claimed_fp,
+            created_at=float(data["created_at"]),
             kem_algorithm=str(data.get("kem_algorithm", "ML-KEM-1024")),
             sig_algorithm=str(data.get("sig_algorithm", "ML-DSA-87")),
-            kem_public_key=base64.b64decode(str(data["kem_public_key_b64"])),
-            sig_public_key=base64.b64decode(str(data["sig_public_key_b64"])),
+            kem_public_key=kem_pk,
+            sig_public_key=sig_pk,
         )
 
 
@@ -70,7 +98,12 @@ class UnlockedPrivateIdentity:
     def __enter__(self) -> "UnlockedPrivateIdentity":
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> Literal[False]:
         self.wipe()
         return False
 
@@ -80,6 +113,11 @@ class PostQuantumEngine:
     NIST Post-Quantum Cryptography primitives:
     - ML-KEM-1024 (FIPS 203, Category 5 quantum security) for key encapsulation
     - ML-DSA-87 (FIPS 204, Category 5 quantum security) for digital signatures
+
+    Security Notice:
+    The default `kyber-py` and `dilithium-py` backends are pure-Python reference
+    implementations and are not constant-time. For side-channel-hardened production
+    deployments, prefer a C-backed FIPS 203/204 provider such as liboqs.
     """
 
     KEM_ALGORITHM = "ML-KEM-1024"
@@ -125,15 +163,53 @@ class IdentityManager:
     Manages creation, encrypted storage (.obskey), and public export (.obspub)
     of Post-Quantum Vault Identities.
     Private keys are NEVER written in plaintext to disk — always double-encrypted
-    with Argon2id + ChaCha20-Poly1305 -> AES-256-GCM.
+    with Argon2id + ChaCha20-Poly1305 -> AES-256-GCM and stored with 0o600 permissions.
     """
+
+    DEFAULT_PROTECTION_PIPELINE = ["ChaCha20-Poly1305", "AES-256-GCM"]
 
     @staticmethod
     def _sanitize_name(name: str) -> str:
-        safe = "".join(c for c in name.strip() if c.isalnum() or c in ("-", "_"))
-        if not safe:
-            raise ValueError("Identity name must contain alphanumeric characters.")
+        stripped = name.strip()
+        if not stripped or "/" in stripped or "\\" in stripped or ".." in stripped:
+            raise ValueError("Invalid identity name: path separators and '..' are forbidden.")
+        safe = "".join(c for c in stripped if c.isalnum() or c in ("-", "_"))
+        if safe != stripped or not safe:
+            raise ValueError(
+                "Identity name must contain only alphanumeric characters, hyphens, or underscores."
+            )
         return safe
+
+    @classmethod
+    def _resolve_identity_file(
+        cls,
+        name_or_path: str | Path,
+        extensions: Tuple[str, ...],
+        identities_dir: Optional[Path] = None,
+        allow_file_path: bool = True,
+    ) -> Path:
+        if allow_file_path:
+            candidate = Path(name_or_path)
+            if candidate.exists() and candidate.is_file():
+                return candidate
+
+        if isinstance(name_or_path, Path) and not allow_file_path:
+            raw_name = name_or_path.name
+        else:
+            raw_name = str(name_or_path)
+
+        safe_name = cls._sanitize_name(raw_name)
+        base = (identities_dir or get_identities_dir()).resolve()
+        for ext in extensions:
+            target = (base / f"{safe_name}{ext}").resolve()
+            try:
+                target.relative_to(base)
+            except ValueError as exc:
+                raise ValueError(f"Path traversal blocked for identity: {name_or_path}") from exc
+            if target.exists() and target.is_file():
+                return target
+
+        raise FileNotFoundError(f"Identity not found: {name_or_path}")
 
     @classmethod
     def generate_identity(
@@ -142,10 +218,18 @@ class IdentityManager:
         password: SecureBuffer,
         output_dir: Optional[Path] = None,
         kdf_config: Optional[KdfConfig] = None,
+        overwrite: bool = False,
     ) -> Tuple[PublicIdentity, Path, Path]:
         safe_name = cls._sanitize_name(name)
         base_dir = output_dir or get_identities_dir()
         base_dir.mkdir(parents=True, exist_ok=True)
+
+        pub_path = base_dir / f"{safe_name}.obspub"
+        key_path = base_dir / f"{safe_name}.obskey"
+        if not overwrite and (pub_path.exists() or key_path.exists()):
+            raise FileExistsError(
+                f"Identity '{safe_name}' already exists. Refusing to overwrite existing keys."
+            )
 
         kem_pk, kem_sk = ML_KEM_1024.keygen()
         sig_pk, sig_sk = ML_DSA_87.keygen()
@@ -176,8 +260,8 @@ class IdentityManager:
             }
         ).encode("utf-8")
 
-        engines = [ChaCha20Poly1305Engine(), AesGcmEngine()]
-        pipeline_names = [e.algorithm_name for e in engines]
+        pipeline_names = list(cls.DEFAULT_PROTECTION_PIPELINE)
+        engines = default_registry.build_pipeline(pipeline_names)
 
         with KeyDerivationManager.derive_pipeline_keys(
             password=password,
@@ -190,9 +274,6 @@ class IdentityManager:
             for engine, kbuf in zip(engines, keys.layer_keys):
                 encrypted = engine.encrypt(encrypted, kbuf.value, aad=aad)
 
-        pub_path = base_dir / f"{safe_name}.obspub"
-        key_path = base_dir / f"{safe_name}.obskey"
-
         with open(pub_path, "w", encoding="utf-8") as f:
             json.dump(pub_id.to_dict(), f, indent=2)
 
@@ -204,26 +285,23 @@ class IdentityManager:
             "protection_pipeline": pipeline_names,
             "encrypted_secrets_b64": base64.b64encode(encrypted).decode("ascii"),
         }
-        with open(key_path, "w", encoding="utf-8") as f:
-            json.dump(obskey_doc, f, indent=2)
+        write_restricted_file(key_path, json.dumps(obskey_doc, indent=2))
 
         return pub_id, pub_path, key_path
 
     @classmethod
     def load_public_identity(
-        cls, name_or_path: str | Path, identities_dir: Optional[Path] = None
+        cls,
+        name_or_path: str | Path,
+        identities_dir: Optional[Path] = None,
+        allow_file_path: bool = True,
     ) -> PublicIdentity:
-        candidate = Path(name_or_path)
-        if not candidate.exists():
-            base = identities_dir or get_identities_dir()
-            pub_candidate = base / f"{name_or_path}.obspub"
-            key_candidate = base / f"{name_or_path}.obskey"
-            if pub_candidate.exists():
-                candidate = pub_candidate
-            elif key_candidate.exists():
-                candidate = key_candidate
-            else:
-                raise FileNotFoundError(f"Public identity not found: {name_or_path}")
+        candidate = cls._resolve_identity_file(
+            name_or_path,
+            extensions=(".obspub", ".obskey"),
+            identities_dir=identities_dir,
+            allow_file_path=allow_file_path,
+        )
 
         with open(candidate, "r", encoding="utf-8") as f:
             doc = json.load(f)
@@ -238,13 +316,14 @@ class IdentityManager:
         name_or_path: str | Path,
         password: SecureBuffer,
         identities_dir: Optional[Path] = None,
+        allow_file_path: bool = True,
     ) -> UnlockedPrivateIdentity:
-        candidate = Path(name_or_path)
-        if not candidate.exists():
-            base = identities_dir or get_identities_dir()
-            candidate = base / f"{name_or_path}.obskey"
-        if not candidate.exists():
-            raise FileNotFoundError(f"Private identity (.obskey) not found: {name_or_path}")
+        candidate = cls._resolve_identity_file(
+            name_or_path,
+            extensions=(".obskey",),
+            identities_dir=identities_dir,
+            allow_file_path=allow_file_path,
+        )
 
         with open(candidate, "r", encoding="utf-8") as f:
             doc = json.load(f)
@@ -252,10 +331,10 @@ class IdentityManager:
         pub = PublicIdentity.from_dict(doc["public"])
         salt = bytes.fromhex(doc["kdf_salt_hex"])
         kdf_params = doc["kdf_params"]
-        pipeline_names = doc["protection_pipeline"]
+        pipeline_names = list(doc["protection_pipeline"])
         encrypted = base64.b64decode(doc["encrypted_secrets_b64"])
 
-        engines = [ChaCha20Poly1305Engine(), AesGcmEngine()]
+        engines = default_registry.build_pipeline(pipeline_names)
         aad = f"obsidian-obskey-v2:{pub.name}:{pub.fingerprint}".encode("utf-8")
 
         with KeyDerivationManager.derive_pipeline_keys(
@@ -264,6 +343,8 @@ class IdentityManager:
             pipeline=pipeline_names,
             kdf_params=kdf_params,
         ) as keys:
+            if len(engines) != len(keys.layer_keys):
+                raise ValueError("Protection pipeline engine count does not match derived keys.")
             data = encrypted
             for engine, kbuf in zip(reversed(engines), reversed(keys.layer_keys)):
                 data = engine.decrypt(data, kbuf.value, aad=aad)
@@ -274,14 +355,14 @@ class IdentityManager:
         return UnlockedPrivateIdentity(public=pub, kem_secret_key=kem_sk, sig_secret_key=sig_sk)
 
     @classmethod
-    def list_identities(cls, identities_dir: Optional[Path] = None) -> List[Dict[str, object]]:
+    def list_identities(cls, identities_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
         base = identities_dir or get_identities_dir()
         if not base.exists():
             return []
 
-        found: Dict[str, Dict[str, object]] = {}
+        found: Dict[str, Dict[str, Any]] = {}
         for pub_file in sorted(base.glob("*.obspub")):
-            try:
+            with contextlib.suppress(Exception):
                 pub = cls.load_public_identity(pub_file)
                 found[pub.name] = {
                     "name": pub.name,
@@ -293,13 +374,11 @@ class IdentityManager:
                     "public_path": str(pub_file),
                     "private_path": str(base / f"{pub.name}.obskey"),
                 }
-            except Exception:
-                continue
 
         for key_file in sorted(base.glob("*.obskey")):
             name = key_file.stem
             if name not in found:
-                try:
+                with contextlib.suppress(Exception):
                     pub = cls.load_public_identity(key_file)
                     found[pub.name] = {
                         "name": pub.name,
@@ -311,7 +390,5 @@ class IdentityManager:
                         "public_path": str(base / f"{pub.name}.obspub"),
                         "private_path": str(key_file),
                     }
-                except Exception:
-                    continue
 
         return list(found.values())

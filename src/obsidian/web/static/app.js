@@ -91,13 +91,20 @@
     },
   };
 
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
   function toast(msg, isError = false) {
-    const el = document.getElementById("toast");
-    el.textContent = msg;
-    el.style.borderColor = isError ? "#ef4444" : "#10b981";
-    el.classList.remove("hidden");
-    clearTimeout(el._timer);
-    el._timer = setTimeout(() => el.classList.add("hidden"), 5000);
+    const t = document.getElementById("toast");
+    t.textContent = msg;
+    t.style.borderColor = isError ? "#ef4444" : "#10b981";
+    t.classList.remove("hidden");
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.add("hidden"), 5000);
   }
 
   async function api(path, options = {}) {
@@ -121,42 +128,67 @@
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
     const dict = I18N[lang];
-    document.querySelectorAll("[data-i18n]").forEach((el) => {
-      const k = el.getAttribute("data-i18n");
-      if (dict[k]) el.textContent = dict[k];
+    document.querySelectorAll("[data-i18n]").forEach((node) => {
+      const k = node.getAttribute("data-i18n");
+      if (dict[k]) node.textContent = dict[k];
     });
     if (appState.status) renderStatus(appState.status);
   }
 
   function renderPipelineEditor(allAlgos) {
     const container = document.getElementById("pipeline-editor");
-    container.innerHTML = "";
+    container.replaceChildren();
     const active = appState.activePipeline;
 
     active.forEach((name, idx) => {
-      const row = document.createElement("div");
-      row.className = "pipe-row";
-      row.innerHTML = `
-        <div><strong>#${idx + 1}</strong> ${name}</div>
-        <div class="pipe-actions">
-          <button type="button" class="btn btn-ghost btn-sm" data-act="up" data-idx="${idx}">↑</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-act="down" data-idx="${idx}">↓</button>
-          <button type="button" class="btn btn-danger btn-sm" data-act="remove" data-idx="${idx}">✕</button>
-        </div>
-      `;
+      const row = el("div", "pipe-row");
+
+      const label = el("div");
+      label.appendChild(el("strong", "", `#${idx + 1}`));
+      label.appendChild(document.createTextNode(` ${name}`));
+
+      const actions = el("div", "pipe-actions");
+      const upBtn = el("button", "btn btn-ghost btn-sm", "↑");
+      upBtn.type = "button";
+      upBtn.onclick = () => {
+        if (idx > 0) {
+          [active[idx - 1], active[idx]] = [active[idx], active[idx - 1]];
+          renderPipelineEditor(allAlgos);
+        }
+      };
+
+      const downBtn = el("button", "btn btn-ghost btn-sm", "↓");
+      downBtn.type = "button";
+      downBtn.onclick = () => {
+        if (idx < active.length - 1) {
+          [active[idx + 1], active[idx]] = [active[idx], active[idx + 1]];
+          renderPipelineEditor(allAlgos);
+        }
+      };
+
+      const remBtn = el("button", "btn btn-danger btn-sm", "✕");
+      remBtn.type = "button";
+      remBtn.onclick = () => {
+        if (active.length <= 1) {
+          toast("At least 1 encryption layer is required.", true);
+          return;
+        }
+        active.splice(idx, 1);
+        renderPipelineEditor(allAlgos);
+      };
+
+      actions.append(upBtn, downBtn, remBtn);
+      row.append(label, actions);
       container.appendChild(row);
     });
 
     const inactive = allAlgos.filter((a) => !active.includes(a.name));
     if (inactive.length > 0) {
-      const addWrap = document.createElement("div");
-      addWrap.className = "btn-row";
+      const addWrap = el("div", "btn-row");
       addWrap.style.marginTop = "0.5rem";
       inactive.forEach((a) => {
-        const b = document.createElement("button");
+        const b = el("button", "btn btn-outline btn-sm", `+ ${a.name}`);
         b.type = "button";
-        b.className = "btn btn-outline btn-sm";
-        b.textContent = `+ ${a.name}`;
         b.onclick = () => {
           appState.activePipeline.push(a.name);
           renderPipelineEditor(allAlgos);
@@ -165,24 +197,25 @@
       });
       container.appendChild(addWrap);
     }
+  }
 
-    container.querySelectorAll("button[data-act]").forEach((btn) => {
-      btn.onclick = () => {
-        const i = Number(btn.dataset.idx);
-        const act = btn.dataset.act;
-        if (act === "up" && i > 0) {
-          [active[i - 1], active[i]] = [active[i], active[i - 1]];
-        } else if (act === "down" && i < active.length - 1) {
-          [active[i + 1], active[i]] = [active[i], active[i + 1]];
-        } else if (act === "remove") {
-          if (active.length <= 1) {
-            toast("At least 1 encryption layer is required.", true);
-            return;
-          }
-          active.splice(i, 1);
-        }
-        renderPipelineEditor(allAlgos);
-      };
+  function populateSelect(sel, items, emptyLabel, prependNoneLabel = null) {
+    sel.replaceChildren();
+    if (prependNoneLabel !== null) {
+      const opt = el("option", "", prependNoneLabel);
+      opt.value = "";
+      sel.appendChild(opt);
+    }
+    if (!items.length && prependNoneLabel === null) {
+      const opt = el("option", "", emptyLabel);
+      opt.value = "";
+      sel.appendChild(opt);
+      return;
+    }
+    items.forEach(({ value, label }) => {
+      const opt = el("option", "", label);
+      opt.value = value;
+      sel.appendChild(opt);
     });
   }
 
@@ -205,53 +238,67 @@
     document.getElementById("dash-shield").textContent = st.shield_active ? "ACTIVE ✓" : "INACTIVE";
     document.getElementById("dash-id-count").textContent = String(st.identities.length);
 
+    // Active pipeline chips
     const pipeEl = document.getElementById("dash-pipeline");
-    pipeEl.innerHTML = st.config.crypto.pipeline
-      .map((name, i) => `<span class="chip">${i + 1}. ${name}</span>`)
-      .join(" <span>→</span> ");
+    pipeEl.replaceChildren();
+    st.config.crypto.pipeline.forEach((name, i) => {
+      if (i > 0) {
+        pipeEl.appendChild(document.createTextNode(" "));
+        pipeEl.appendChild(el("span", "", "→"));
+        pipeEl.appendChild(document.createTextNode(" "));
+      }
+      pipeEl.appendChild(el("span", "chip", `${i + 1}. ${name}`));
+    });
 
+    // Registered algorithms
     const algosEl = document.getElementById("dash-algos");
-    algosEl.innerHTML = st.algorithms
-      .map(
-        (a) => `
-        <div class="algo-item">
-          <div class="name">${a.name} (${a.key_size_bits}-bit)</div>
-          <div class="std">${a.standard}</div>
-          <div class="desc">${a.description}</div>
-        </div>`
-      )
-      .join("");
+    algosEl.replaceChildren();
+    st.algorithms.forEach((a) => {
+      const item = el("div", "algo-item");
+      item.append(
+        el("div", "name", `${a.name} (${a.key_size_bits}-bit)`),
+        el("div", "std", a.standard),
+        el("div", "desc", a.description)
+      );
+      algosEl.appendChild(item);
+    });
 
-    // Populate identity dropdowns
-    const idOpts = st.identities
-      .map((id) => `<option value="${id.name}">${id.name} (${id.fingerprint.slice(0, 10)}…)</option>`)
-      .join("");
+    // Populate identity dropdowns safely
+    const idItems = st.identities.map((id) => ({
+      value: id.name,
+      label: `${id.name} (${String(id.fingerprint).slice(0, 10)}…)`,
+    }));
     document.querySelectorAll(".identity-select").forEach((sel) => {
-      sel.innerHTML = idOpts || `<option value="">— No PQC Identity —</option>`;
+      populateSelect(sel, idItems, "— No PQC Identity —");
     });
     document.querySelectorAll(".identity-select-optional").forEach((sel) => {
-      sel.innerHTML = `<option value="">— None (Password-Only) —</option>` + idOpts;
+      populateSelect(sel, idItems, "", "— None (Password-Only) —");
     });
 
-    // Populate identities list
+    // Populate identities list safely
     const idList = document.getElementById("identities-list");
-    idList.innerHTML = st.identities.length
-      ? st.identities
-          .map(
-            (id) => `
-          <div class="list-item">
-            <div><strong>${id.name}</strong> — ${id.kem_algorithm} + ${id.sig_algorithm}</div>
-            <div class="mono">Fingerprint: ${id.fingerprint}</div>
-            <div class="mono">Public: ${id.public_path}</div>
-          </div>`
-          )
-          .join("")
-      : `<div class="muted">No Post-Quantum identities created yet.</div>`;
+    idList.replaceChildren();
+    if (!st.identities.length) {
+      idList.appendChild(el("div", "muted", "No Post-Quantum identities created yet."));
+    } else {
+      st.identities.forEach((id) => {
+        const item = el("div", "list-item");
+        const title = el("div");
+        title.appendChild(el("strong", "", id.name));
+        title.appendChild(document.createTextNode(` — ${id.kem_algorithm} + ${id.sig_algorithm}`));
+        item.append(
+          title,
+          el("div", "mono", `Fingerprint: ${id.fingerprint}`),
+          el("div", "mono", `Public: ${id.public_path}`)
+        );
+        idList.appendChild(item);
+      });
+    }
 
-    // Populate GDrive profiles
-    const gdOpts = st.gdrive_profiles.map((p) => `<option value="${p}">${p}</option>`).join("");
+    // Populate GDrive profiles safely
+    const gdItems = st.gdrive_profiles.map((p) => ({ value: p, label: p }));
     document.querySelectorAll(".gdrive-select").forEach((sel) => {
-      sel.innerHTML = gdOpts || `<option value="">— No Drive Profile —</option>`;
+      populateSelect(sel, gdItems, "— No Drive Profile —");
     });
 
     // Populate config form
@@ -279,12 +326,23 @@
     boxEl.classList.remove("hidden");
     while (true) {
       const job = await api(`/api/jobs/${jobId}`);
-      const pct = Math.round((job.current / Math.max(1, job.total)) * 100);
-      boxEl.innerHTML = `
-        <div><strong>${job.status.toUpperCase()}</strong> — ${job.message} (${pct}%)</div>
-        <div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>
-        ${job.result ? `<pre class="mono">${JSON.stringify(job.result, null, 2)}</pre>` : ""}
-      `;
+      const pct = Math.min(100, Math.max(0, Math.round((job.current / Math.max(1, job.total)) * 100)));
+
+      boxEl.replaceChildren();
+      const header = el("div");
+      header.appendChild(el("strong", "", String(job.status).toUpperCase()));
+      header.appendChild(document.createTextNode(` — ${job.message} (${pct}%)`));
+
+      const barBg = el("div", "bar-bg");
+      const barFill = el("div", "bar-fill");
+      barFill.style.width = `${pct}%`;
+      barBg.appendChild(barFill);
+
+      boxEl.append(header, barBg);
+      if (job.result) {
+        boxEl.appendChild(el("pre", "mono", JSON.stringify(job.result, null, 2)));
+      }
+
       if (job.status === "completed") {
         toast("Operation completed successfully!");
         refreshStatus();
@@ -447,7 +505,7 @@
     }
   };
 
-  // List Snapshots
+  // List Snapshots (XSS-safe DOM rendering)
   document.getElementById("btn-list-snaps").onclick = async () => {
     const f = document.getElementById("form-restore");
     try {
@@ -462,19 +520,19 @@
         }),
       });
       const list = document.getElementById("snap-list");
-      list.innerHTML = res.snapshots.length
-        ? res.snapshots
-            .map(
-              (sid) =>
-                `<div class="list-item mono" style="cursor:pointer" data-sid="${sid}">${sid}</div>`
-            )
-            .join("")
-        : `<div class="muted">No snapshots found.</div>`;
-      list.querySelectorAll("[data-sid]").forEach((el) => {
-        el.onclick = () => {
-          document.getElementById("rs-snap-id").value = el.dataset.sid;
-        };
-      });
+      list.replaceChildren();
+      if (!res.snapshots.length) {
+        list.appendChild(el("div", "muted", "No snapshots found."));
+      } else {
+        res.snapshots.forEach((sid) => {
+          const item = el("div", "list-item mono", sid);
+          item.style.cursor = "pointer";
+          item.onclick = () => {
+            document.getElementById("rs-snap-id").value = sid;
+          };
+          list.appendChild(item);
+        });
+      }
     } catch (err) {
       toast(err.message, true);
     }

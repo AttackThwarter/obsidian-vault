@@ -1,7 +1,5 @@
-import json
 import os
 import socket
-import time
 from pathlib import Path
 
 import pytest
@@ -9,21 +7,20 @@ from fastapi.testclient import TestClient
 
 from obsidian.core.antiforensics import (
     AirGapViolationError,
-    SecureShredder,
     disable_airgap,
     enable_airgap,
 )
-from obsidian.core.config import KdfConfig, ObsidianConfig, load_config, save_config
-from obsidian.core.memory import SecureBuffer, active_buffer_count, wipe_all_buffers
+from obsidian.core.config import KdfConfig, ObsidianConfig, save_config
+from obsidian.core.memory import SecureBuffer, active_buffer_count
 from obsidian.core.processor import BackupOptions, ObsidianProcessor
 from obsidian.crypto.engines import (
     AesGcmEngine,
     AesGcmSivEngine,
-    CamelliaCtrHmacEngine,
+    CamelliaCbcHmacEngine,
     ChaCha20Poly1305Engine,
 )
 from obsidian.crypto.interfaces import ICryptoEngine
-from obsidian.crypto.pqc import IdentityManager, PostQuantumEngine
+from obsidian.crypto.pqc import IdentityManager
 from obsidian.crypto.registry import AlgorithmRegistry
 from obsidian.storage.gdrive import EncryptedCredentialVault, GoogleDriveStorageBackend
 from obsidian.storage.local import LocalStorageBackend
@@ -40,7 +37,7 @@ def test_all_four_standard_engines_and_aad():
     for eng in (
         ChaCha20Poly1305Engine(),
         AesGcmEngine(),
-        CamelliaCtrHmacEngine(),
+        CamelliaCbcHmacEngine(),
         AesGcmSivEngine(),
     ):
         ct = eng.encrypt(plaintext, key, aad=aad)
@@ -221,7 +218,7 @@ def test_web_ui_security_headers_auth_and_panic(tmp_path: Path, monkeypatch):
 
     token = "test-ephemeral-token-12345"
     app = create_app(session_token=token, config_path=cfg_path)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
 
     # Unauthorized without token
     assert client.get("/").status_code == 401

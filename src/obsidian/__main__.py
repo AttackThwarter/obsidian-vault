@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
 import typer
 from rich.console import Console
@@ -13,6 +13,7 @@ from obsidian.core.processor import BackupOptions, ObsidianProcessor
 from obsidian.crypto.pqc import IdentityManager
 from obsidian.crypto.registry import default_registry
 from obsidian.storage.gdrive import GoogleDriveStorageBackend
+from obsidian.storage.interfaces import IStorageBackend
 from obsidian.storage.local import LocalStorageBackend
 from obsidian.web.server import run_server
 
@@ -26,9 +27,12 @@ console = Console()
 
 @app.callback()
 def _startup(
-    air_gapped: bool = typer.Option(
-        False, "--air-gapped", help="Strictly block all outbound non-loopback network access."
-    ),
+    air_gapped: Annotated[
+        bool,
+        typer.Option(
+            "--air-gapped", help="Strictly block all outbound non-loopback network access."
+        ),
+    ] = False,
 ) -> None:
     cfg = load_config()
     if cfg.security.anti_forensics_enabled:
@@ -39,8 +43,10 @@ def _startup(
 
 @app.command()
 def ui(
-    port: int = typer.Option(8765, "--port", "-p", help="Localhost port for Web UI."),
-    no_browser: bool = typer.Option(False, "--no-browser", help="Do not auto-open browser."),
+    port: Annotated[int, typer.Option("--port", "-p", help="Localhost port for Web UI.")] = 8765,
+    no_browser: Annotated[
+        bool, typer.Option("--no-browser", help="Do not auto-open browser.")
+    ] = False,
 ) -> None:
     """Launch the offline 127.0.0.1 Web UI console."""
     run_server(host="127.0.0.1", port=port, open_browser=not no_browser)
@@ -66,15 +72,20 @@ def algorithms() -> None:
 
 @app.command()
 def keygen(
-    name: str = typer.Option(..., "--name", "-n", help="Identity name (e.g. main-vault)."),
-    password: str = typer.Option(
-        ..., "--password", prompt=True, hide_input=True, confirmation_prompt=True
-    ),
+    name: Annotated[str, typer.Option("--name", "-n", help="Identity name (e.g. main-vault).")],
+    password: Annotated[
+        str, typer.Option("--password", prompt=True, hide_input=True, confirmation_prompt=True)
+    ],
+    overwrite: Annotated[
+        bool, typer.Option("--overwrite", help="Overwrite an existing identity with the same name.")
+    ] = False,
 ) -> None:
     """Generate a NIST Post-Quantum identity (ML-KEM-1024 + ML-DSA-87)."""
     cfg = load_config()
     with SecureBuffer(password) as pwd:
-        pub, pub_path, key_path = IdentityManager.generate_identity(name, pwd, kdf_config=cfg.kdf)
+        pub, pub_path, key_path = IdentityManager.generate_identity(
+            name, pwd, kdf_config=cfg.kdf, overwrite=overwrite
+        )
     console.print(f"[bold green]Identity '{pub.name}' generated![/bold green]")
     console.print(f"Fingerprint : [cyan]{pub.fingerprint}[/cyan]")
     console.print(f"Public Key  : {pub_path}")
@@ -83,22 +94,39 @@ def keygen(
 
 @app.command()
 def encrypt(
-    source: Path = typer.Argument(..., exists=True, help="Source file or directory."),
-    output: Path = typer.Argument(..., help="Output .obsvault container file."),
-    mode: str = typer.Option("hybrid_pqc", "--mode", "-m", help="hybrid_pqc or password_only"),
-    identity: Optional[str] = typer.Option(None, "--identity", "-i", help="PQC identity name."),
-    pipeline: Optional[List[str]] = typer.Option(
-        None, "--algo", "-a", help="Repeatable cipher layer name."
-    ),
-    shred: bool = typer.Option(False, "--shred", help="Securely shred source after encryption."),
-    no_padding: bool = typer.Option(False, "--no-padding", help="Disable size-hiding padding."),
-    password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
+    source: Annotated[Path, typer.Argument(exists=True, help="Source file or directory.")],
+    output: Annotated[Path, typer.Argument(help="Output .obsvault container file.")],
+    password: Annotated[str, typer.Option("--password", prompt=True, hide_input=True)],
+    mode: Annotated[
+        str, typer.Option("--mode", "-m", help="hybrid_pqc or password_only")
+    ] = "hybrid_pqc",
+    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="PQC identity name.")] = None,
+    identity_password: Annotated[
+        Optional[str],
+        typer.Option(
+            "--identity-password",
+            help="Optional separate password to unlock .obskey (defaults to --password).",
+        ),
+    ] = None,
+    pipeline: Annotated[
+        Optional[List[str]], typer.Option("--algo", "-a", help="Repeatable cipher layer name.")
+    ] = None,
+    shred: Annotated[
+        bool, typer.Option("--shred", help="Securely shred source after encryption.")
+    ] = False,
+    no_padding: Annotated[
+        bool, typer.Option("--no-padding", help="Disable size-hiding padding.")
+    ] = False,
 ) -> None:
     """Standalone zero-knowledge encryption of a file or folder into a single .obsvault file."""
     cfg = load_config()
     proc = ObsidianProcessor()
-    with SecureBuffer(password) as pwd:
-        priv = IdentityManager.unlock_private_identity(identity, pwd) if (mode == "hybrid_pqc" and identity) else None
+    with SecureBuffer(password) as pwd, SecureBuffer(identity_password or password) as id_pwd:
+        priv = (
+            IdentityManager.unlock_private_identity(identity, id_pwd)
+            if (mode == "hybrid_pqc" and identity)
+            else None
+        )
         try:
             opts = BackupOptions(
                 pipeline=pipeline or list(cfg.crypto.pipeline),
@@ -124,15 +152,19 @@ def encrypt(
 
 @app.command()
 def decrypt(
-    vault_file: Path = typer.Argument(..., exists=True, help="Encrypted .obsvault file."),
-    output: Path = typer.Argument(..., help="Destination directory or file path."),
-    identity: Optional[str] = typer.Option(None, "--identity", "-i", help="PQC identity name."),
-    password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
+    vault_file: Annotated[Path, typer.Argument(exists=True, help="Encrypted .obsvault file.")],
+    output: Annotated[Path, typer.Argument(help="Destination directory or file path.")],
+    password: Annotated[str, typer.Option("--password", prompt=True, hide_input=True)],
+    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="PQC identity name.")] = None,
+    identity_password: Annotated[
+        Optional[str],
+        typer.Option("--identity-password", help="Optional separate password for .obskey."),
+    ] = None,
 ) -> None:
     """Decrypt and verify a standalone .obsvault container."""
     proc = ObsidianProcessor()
-    with SecureBuffer(password) as pwd:
-        priv = IdentityManager.unlock_private_identity(identity, pwd) if identity else None
+    with SecureBuffer(password) as pwd, SecureBuffer(identity_password or password) as id_pwd:
+        priv = IdentityManager.unlock_private_identity(identity, id_pwd) if identity else None
         try:
             restored = proc.decrypt_standalone(
                 vault_file, output, password=pwd, private_identity=priv
@@ -145,26 +177,47 @@ def decrypt(
 
 @app.command()
 def backup(
-    source: Path = typer.Argument(..., exists=True, help="Source file or directory."),
-    dest: str = typer.Option(..., "--dest", "-d", help="Local vault path or 'gdrive:<profile>'."),
-    mode: str = typer.Option("hybrid_pqc", "--mode", "-m", help="hybrid_pqc or password_only"),
-    identity: Optional[str] = typer.Option(None, "--identity", "-i", help="PQC identity name."),
-    snapshot_mode: str = typer.Option("full", "--snapshot-mode", help="full or incremental"),
-    gdrive_folder: str = typer.Option("ObsidianVault", "--gdrive-folder"),
-    password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
+    source: Annotated[Path, typer.Argument(exists=True, help="Source file or directory.")],
+    dest: Annotated[str, typer.Option("--dest", "-d", help="Local vault path or 'gdrive:<profile>'.")],
+    password: Annotated[str, typer.Option("--password", prompt=True, hide_input=True)],
+    mode: Annotated[
+        str, typer.Option("--mode", "-m", help="hybrid_pqc or password_only")
+    ] = "hybrid_pqc",
+    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="PQC identity name.")] = None,
+    identity_password: Annotated[
+        Optional[str],
+        typer.Option("--identity-password", help="Optional separate password for .obskey."),
+    ] = None,
+    gdrive_password: Annotated[
+        Optional[str],
+        typer.Option("--gdrive-password", help="Optional separate password for .obscred."),
+    ] = None,
+    snapshot_mode: Annotated[
+        str, typer.Option("--snapshot-mode", help="full or incremental")
+    ] = "full",
+    gdrive_folder: Annotated[str, typer.Option("--gdrive-folder")] = "ObsidianVault",
 ) -> None:
     """Create a zero-knowledge encrypted snapshot in Local or Google Drive storage."""
     cfg = load_config()
     proc = ObsidianProcessor()
-    with SecureBuffer(password) as pwd:
+    with (
+        SecureBuffer(password) as pwd,
+        SecureBuffer(identity_password or password) as id_pwd,
+        SecureBuffer(gdrive_password or password) as gd_pwd,
+    ):
+        storage: IStorageBackend
         if dest.startswith("gdrive:"):
             storage = GoogleDriveStorageBackend(
-                profile_name=dest.split(":", 1)[1], password=pwd, folder_name=gdrive_folder
+                profile_name=dest.split(":", 1)[1], password=gd_pwd, folder_name=gdrive_folder
             )
         else:
             storage = LocalStorageBackend(dest)
 
-        priv = IdentityManager.unlock_private_identity(identity, pwd) if (mode == "hybrid_pqc" and identity) else None
+        priv = (
+            IdentityManager.unlock_private_identity(identity, id_pwd)
+            if (mode == "hybrid_pqc" and identity)
+            else None
+        )
         try:
             opts = BackupOptions(
                 pipeline=list(cfg.crypto.pipeline),
@@ -190,24 +243,37 @@ def backup(
 
 @app.command()
 def restore(
-    dest: str = typer.Option(..., "--vault", "-v", help="Local vault path or 'gdrive:<profile>'."),
-    output: Path = typer.Argument(..., help="Destination directory."),
-    snapshot_id: Optional[str] = typer.Option(None, "--snapshot", "-s", help="Snapshot ID."),
-    identity: Optional[str] = typer.Option(None, "--identity", "-i", help="PQC identity name."),
-    gdrive_folder: str = typer.Option("ObsidianVault", "--gdrive-folder"),
-    password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
+    dest: Annotated[str, typer.Option("--vault", "-v", help="Local vault path or 'gdrive:<profile>'.")],
+    output: Annotated[Path, typer.Argument(help="Destination directory.")],
+    password: Annotated[str, typer.Option("--password", prompt=True, hide_input=True)],
+    snapshot_id: Annotated[Optional[str], typer.Option("--snapshot", "-s", help="Snapshot ID.")] = None,
+    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="PQC identity name.")] = None,
+    identity_password: Annotated[
+        Optional[str],
+        typer.Option("--identity-password", help="Optional separate password for .obskey."),
+    ] = None,
+    gdrive_password: Annotated[
+        Optional[str],
+        typer.Option("--gdrive-password", help="Optional separate password for .obscred."),
+    ] = None,
+    gdrive_folder: Annotated[str, typer.Option("--gdrive-folder")] = "ObsidianVault",
 ) -> None:
     """Restore a snapshot from Local or Google Drive storage."""
     proc = ObsidianProcessor()
-    with SecureBuffer(password) as pwd:
+    with (
+        SecureBuffer(password) as pwd,
+        SecureBuffer(identity_password or password) as id_pwd,
+        SecureBuffer(gdrive_password or password) as gd_pwd,
+    ):
+        storage: IStorageBackend
         if dest.startswith("gdrive:"):
             storage = GoogleDriveStorageBackend(
-                profile_name=dest.split(":", 1)[1], password=pwd, folder_name=gdrive_folder
+                profile_name=dest.split(":", 1)[1], password=gd_pwd, folder_name=gdrive_folder
             )
         else:
             storage = LocalStorageBackend(dest)
 
-        priv = IdentityManager.unlock_private_identity(identity, pwd) if identity else None
+        priv = IdentityManager.unlock_private_identity(identity, id_pwd) if identity else None
         try:
             restored = proc.restore_from_storage(
                 storage, output, snapshot_id=snapshot_id, password=pwd, private_identity=priv
@@ -220,24 +286,42 @@ def restore(
 
 @app.command()
 def verify(
-    vault: str = typer.Argument(..., help="Local vault path or 'gdrive:<profile>'."),
-    snapshot_id: Optional[str] = typer.Option(None, "--snapshot", "-s"),
-    identity: Optional[str] = typer.Option(None, "--identity", "-i"),
-    gdrive_folder: str = typer.Option("ObsidianVault", "--gdrive-folder"),
-    password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
+    vault: Annotated[str, typer.Argument(help="Local vault path or 'gdrive:<profile>'.")],
+    password: Annotated[str, typer.Option("--password", prompt=True, hide_input=True)],
+    snapshot_id: Annotated[Optional[str], typer.Option("--snapshot", "-s")] = None,
+    identity: Annotated[Optional[str], typer.Option("--identity", "-i")] = None,
+    identity_password: Annotated[
+        Optional[str],
+        typer.Option("--identity-password", help="Optional separate password for .obskey."),
+    ] = None,
+    gdrive_password: Annotated[
+        Optional[str],
+        typer.Option("--gdrive-password", help="Optional separate password for .obscred."),
+    ] = None,
+    gdrive_folder: Annotated[str, typer.Option("--gdrive-folder")] = "ObsidianVault",
 ) -> None:
     """Verify HMAC, ML-DSA-87 signature, encrypted manifest, and all blob SHA-256 hashes."""
     proc = ObsidianProcessor()
-    with SecureBuffer(password) as pwd:
-        storage = (
+    with (
+        SecureBuffer(password) as pwd,
+        SecureBuffer(identity_password or password) as id_pwd,
+        SecureBuffer(gdrive_password or password) as gd_pwd,
+    ):
+        storage: IStorageBackend = (
             GoogleDriveStorageBackend(
-                profile_name=vault.split(":", 1)[1], password=pwd, folder_name=gdrive_folder
+                profile_name=vault.split(":", 1)[1], password=gd_pwd, folder_name=gdrive_folder
             )
             if vault.startswith("gdrive:")
             else LocalStorageBackend(vault)
         )
-        sid = snapshot_id or proc.list_snapshot_ids(storage)[-1]
-        priv = IdentityManager.unlock_private_identity(identity, pwd) if identity else None
+        if snapshot_id:
+            sid = snapshot_id
+        else:
+            ids = proc.list_snapshot_ids(storage)
+            if not ids:
+                raise ValueError("No snapshots found in vault.")
+            sid = ids[-1]
+        priv = IdentityManager.unlock_private_identity(identity, id_pwd) if identity else None
         try:
             res = proc.verify_snapshot(storage, sid, password=pwd, private_identity=priv)
         finally:
@@ -248,9 +332,11 @@ def verify(
 
 @app.command("gdrive-auth")
 def gdrive_auth(
-    profile: str = typer.Option(..., "--profile", "-p", help="Profile name to save."),
-    credentials_file: Path = typer.Argument(..., exists=True, help="Google OAuth credentials.json"),
-    password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
+    profile: Annotated[str, typer.Option("--profile", "-p", help="Profile name to save.")],
+    credentials_file: Annotated[
+        Path, typer.Argument(exists=True, help="Google OAuth credentials.json")
+    ],
+    password: Annotated[str, typer.Option("--password", prompt=True, hide_input=True)],
 ) -> None:
     """Authorize Google Drive OAuth and store the token encrypted in .obscred."""
     client_cfg = json.loads(credentials_file.read_text(encoding="utf-8"))
