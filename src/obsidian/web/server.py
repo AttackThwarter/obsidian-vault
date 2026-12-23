@@ -813,18 +813,20 @@ def create_app(
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
 
-        with SecureBuffer(req.password) as pwd:
-            if req.run_oauth:
-                try:
+        try:
+            with SecureBuffer(req.password) as pwd:
+                if req.run_oauth:
                     path = GoogleDriveStorageBackend.authorize_from_client_config(
                         req.profile_name, client_cfg, pwd
                     )
-                except AirGapViolationError as exc:
-                    raise HTTPException(status_code=403, detail=str(exc)) from exc
-            else:
-                path = EncryptedCredentialVault.save_credentials(
-                    req.profile_name, {"client_config": client_cfg}, pwd
-                )
+                else:
+                    path = EncryptedCredentialVault.save_credentials(
+                        req.profile_name, {"client_config": client_cfg}, pwd
+                    )
+        except AirGapViolationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"status": "saved", "profile": req.profile_name, "path": str(path)}
 
     @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_token)])

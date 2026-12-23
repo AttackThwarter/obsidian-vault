@@ -1,9 +1,18 @@
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Type, TypeVar
 
 import yaml  # type: ignore[import-untyped]
+
+_T = TypeVar("_T")
+
+
+def _filter_dataclass_kwargs(cls: Type[_T], raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    valid = {f.name for f in fields(cls)}  # type: ignore[arg-type]
+    return {k: v for k, v in raw.items() if k in valid}
 
 
 def get_obsidian_home() -> Path:
@@ -85,11 +94,13 @@ class ObsidianConfig:
     def from_dict(cls, data: Dict[str, Any]) -> "ObsidianConfig":
         return cls(
             version=str(data.get("version", "2.0")),
-            kdf=KdfConfig(**data.get("kdf", {})),
-            crypto=CryptoConfig(**data.get("crypto", {})),
-            backup=BackupConfig(**data.get("backup", {})),
-            security=SecurityConfig(**data.get("security", {})),
-            web_ui=WebUiConfig(**data.get("web_ui", {})),
+            kdf=KdfConfig(**_filter_dataclass_kwargs(KdfConfig, data.get("kdf"))),
+            crypto=CryptoConfig(**_filter_dataclass_kwargs(CryptoConfig, data.get("crypto"))),
+            backup=BackupConfig(**_filter_dataclass_kwargs(BackupConfig, data.get("backup"))),
+            security=SecurityConfig(
+                **_filter_dataclass_kwargs(SecurityConfig, data.get("security"))
+            ),
+            web_ui=WebUiConfig(**_filter_dataclass_kwargs(WebUiConfig, data.get("web_ui"))),
             default_identity=data.get("default_identity"),
             storage_profiles=dict(data.get("storage_profiles", {})),
         )

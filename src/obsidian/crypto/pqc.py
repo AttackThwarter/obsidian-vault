@@ -328,6 +328,9 @@ class IdentityManager:
         with open(candidate, "r", encoding="utf-8") as f:
             doc = json.load(f)
 
+        if doc.get("format") != "obsidian-pqc-private-v2":
+            raise ValueError(f"Unsupported private identity format: {doc.get('format')!r}")
+
         pub = PublicIdentity.from_dict(doc["public"])
         salt = bytes.fromhex(doc["kdf_salt_hex"])
         kdf_params = doc["kdf_params"]
