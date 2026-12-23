@@ -374,9 +374,12 @@
 
   // Panic Wipe
   document.getElementById("btn-panic").onclick = async () => {
+    document.querySelectorAll('input[type="password"]').forEach((inp) => {
+      inp.value = "";
+    });
     try {
       const res = await api("/api/security/panic", { method: "POST" });
-      toast(`PANIC WIPE: ${res.wiped_buffers} RAM buffer(s) zeroed!`);
+      toast(`PANIC WIPE: ${res.wiped_buffers} RAM buffer(s) zeroed & password fields cleared!`);
       refreshStatus();
     } catch (err) {
       toast(err.message, true);

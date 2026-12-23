@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -101,6 +102,20 @@ class ObsidianProcessor:
                 f"Unsupported compression '{opts.compression}'. "
                 f"Expected one of {VALID_COMPRESSIONS}."
             )
+
+    @staticmethod
+    def _validate_snapshot_id(snapshot_id: str) -> str:
+        if (
+            not snapshot_id
+            or "/" in snapshot_id
+            or "\\" in snapshot_id
+            or ".." in snapshot_id
+            or "\x00" in snapshot_id
+        ):
+            raise ValueError(f"SECURITY ALERT: Invalid snapshot_id: {snapshot_id!r}")
+        if not all(c.isalnum() or c in ("-", "_") for c in snapshot_id):
+            raise ValueError(f"SECURITY ALERT: Unsafe characters in snapshot_id: {snapshot_id!r}")
+        return snapshot_id
 
     @staticmethod
     def _validate_root_name(root_name: str) -> str:
@@ -316,7 +331,8 @@ class ObsidianProcessor:
         private_identity: Optional[UnlockedPrivateIdentity] = None,
         public_identity: Optional[PublicIdentity] = None,
     ) -> Dict[str, Any]:
-        header = json.loads(storage.get_bytes(f"snapshots/{snapshot_id}.obshdr").decode("utf-8"))
+        safe_sid = self._validate_snapshot_id(snapshot_id)
+        header = json.loads(storage.get_bytes(f"snapshots/{safe_sid}.obshdr").decode("utf-8"))
         manifest, bundle, pqc_ss = self._verify_and_decrypt_header(
             header, password, private_identity, public_identity
         )
@@ -611,13 +627,14 @@ class ObsidianProcessor:
         ] = {}
 
         def _load_snapshot_ctx(sid: str) -> Tuple[Dict[str, Any], Dict[str, Any], PipelineKeyBundle]:
-            if sid not in header_cache:
-                hdr = json.loads(storage.get_bytes(f"snapshots/{sid}.obshdr").decode("utf-8"))
+            safe_sid = self._validate_snapshot_id(sid)
+            if safe_sid not in header_cache:
+                hdr = json.loads(storage.get_bytes(f"snapshots/{safe_sid}.obshdr").decode("utf-8"))
                 man, bdl, ss = self._verify_and_decrypt_header(
                     hdr, password, private_identity, public_identity
                 )
-                header_cache[sid] = (hdr, man, bdl, ss)
-            h, m, b, _ = header_cache[sid]
+                header_cache[safe_sid] = (hdr, man, bdl, ss)
+            h, m, b, _ = header_cache[safe_sid]
             return h, m, b
 
         try:
@@ -666,33 +683,44 @@ class ObsidianProcessor:
                 padded = bool(owner_man.get("enable_padding", False))
 
                 hasher = hashlib.sha256()
-                with open(dest_file, "wb") as f_out:
-                    for cmeta in sorted(entry["chunks"], key=lambda x: x["index"]):
-                        blob_key = cmeta["blob_key"]
-                        encrypted_data = storage.get_bytes(blob_key)
+                tmp_dest = dest_file.with_name(
+                    f".{dest_file.name}.{secrets.token_hex(6)}.obsrestore.tmp"
+                )
+                try:
+                    with open(tmp_dest, "wb") as f_out:
+                        for cmeta in sorted(entry["chunks"], key=lambda x: x["index"]):
+                            blob_key = cmeta["blob_key"]
+                            encrypted_data = storage.get_bytes(blob_key)
 
-                        if hashlib.sha256(encrypted_data).hexdigest() != cmeta["sha256"]:
-                            raise ValueError(
-                                f"CORRUPTION DETECTED in blob {blob_key} (chunk {cmeta['index']})!"
-                            )
+                            if hashlib.sha256(encrypted_data).hexdigest() != cmeta["sha256"]:
+                                raise ValueError(
+                                    f"CORRUPTION DETECTED in blob {blob_key} "
+                                    f"(chunk {cmeta['index']})!"
+                                )
 
-                        aad = (
-                            f"obsidian-chunk-v2:{chunk_owner_sid}:{blob_key}:{cmeta['index']}"
-                        ).encode("utf-8")
-                        current_data = encrypted_data
-                        for engine, kbuf in zip(
-                            reversed(owner_engines), reversed(owner_keys.layer_keys)
-                        ):
-                            current_data = engine.decrypt(current_data, kbuf.value, aad=aad)
+                            aad = (
+                                f"obsidian-chunk-v2:{chunk_owner_sid}:{blob_key}:{cmeta['index']}"
+                            ).encode("utf-8")
+                            current_data = encrypted_data
+                            for engine, kbuf in zip(
+                                reversed(owner_engines), reversed(owner_keys.layer_keys)
+                            ):
+                                current_data = engine.decrypt(current_data, kbuf.value, aad=aad)
 
-                        if padded:
-                            current_data = FileStreamer.unpad_chunk(current_data)
-                        current_data = FileStreamer.decompress_chunk(current_data, compression)
-                        f_out.write(current_data)
-                        hasher.update(current_data)
+                            if padded:
+                                current_data = FileStreamer.unpad_chunk(current_data)
+                            current_data = FileStreamer.decompress_chunk(current_data, compression)
+                            f_out.write(current_data)
+                            hasher.update(current_data)
 
-                if hasher.hexdigest() != entry["sha256"]:
-                    raise ValueError(f"Restored file SHA-256 mismatch for: {rel_path}")
+                    if hasher.hexdigest() != entry["sha256"]:
+                        raise ValueError(f"Restored file SHA-256 mismatch for: {rel_path}")
+                    os.replace(tmp_dest, dest_file)
+                except Exception:
+                    with contextlib.suppress(OSError):
+                        if tmp_dest.exists():
+                            tmp_dest.unlink()
+                    raise
 
             return final_root
         finally:
@@ -1026,43 +1054,57 @@ class ObsidianProcessor:
                     )
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     hasher = hashlib.sha256()
+                    tmp_dest = dest_file.with_name(
+                        f".{dest_file.name}.{secrets.token_hex(6)}.obsdecrypt.tmp"
+                    )
+                    try:
+                        with open(tmp_dest, "wb") as f_out:
+                            for cmeta in entry["chunks"]:
+                                clen_bytes = f_in.read(8)
+                                if len(clen_bytes) != 8:
+                                    raise ValueError("Unexpected EOF reading chunk length.")
+                                clen = int.from_bytes(clen_bytes, "big")
+                                if clen <= 0 or clen > MAX_STANDALONE_CHUNK_BYTES:
+                                    raise ValueError(
+                                        f"SECURITY ALERT: Invalid standalone chunk size "
+                                        f"({clen} bytes)."
+                                    )
+                                encrypted_data = f_in.read(clen)
+                                if len(encrypted_data) != clen:
+                                    raise ValueError("Unexpected EOF reading encrypted chunk.")
 
-                    with open(dest_file, "wb") as f_out:
-                        for cmeta in entry["chunks"]:
-                            clen_bytes = f_in.read(8)
-                            if len(clen_bytes) != 8:
-                                raise ValueError("Unexpected EOF reading chunk length.")
-                            clen = int.from_bytes(clen_bytes, "big")
-                            if clen <= 0 or clen > MAX_STANDALONE_CHUNK_BYTES:
-                                raise ValueError(
-                                    f"SECURITY ALERT: Invalid standalone chunk size ({clen} bytes)."
+                                if hashlib.sha256(encrypted_data).hexdigest() != cmeta["sha256"]:
+                                    raise ValueError(
+                                        f"CORRUPTION DETECTED in standalone chunk {cmeta['index']}!"
+                                    )
+
+                                aad = (
+                                    f"obsidian-standalone-v2:{snapshot_id}:"
+                                    f"{cmeta['blob_id']}:{cmeta['index']}"
+                                ).encode("utf-8")
+                                current_data = encrypted_data
+                                for engine, kbuf in zip(
+                                    reversed(engines), reversed(keys.layer_keys)
+                                ):
+                                    current_data = engine.decrypt(
+                                        current_data, kbuf.value, aad=aad
+                                    )
+                                if padded:
+                                    current_data = FileStreamer.unpad_chunk(current_data)
+                                current_data = FileStreamer.decompress_chunk(
+                                    current_data, compression
                                 )
-                            encrypted_data = f_in.read(clen)
-                            if len(encrypted_data) != clen:
-                                raise ValueError("Unexpected EOF reading encrypted chunk.")
+                                f_out.write(current_data)
+                                hasher.update(current_data)
 
-                            if hashlib.sha256(encrypted_data).hexdigest() != cmeta["sha256"]:
-                                raise ValueError(
-                                    f"CORRUPTION DETECTED in standalone chunk {cmeta['index']}!"
-                                )
-
-                            aad = (
-                                f"obsidian-standalone-v2:{snapshot_id}:"
-                                f"{cmeta['blob_id']}:{cmeta['index']}"
-                            ).encode("utf-8")
-                            current_data = encrypted_data
-                            for engine, kbuf in zip(
-                                reversed(engines), reversed(keys.layer_keys)
-                            ):
-                                current_data = engine.decrypt(current_data, kbuf.value, aad=aad)
-                            if padded:
-                                current_data = FileStreamer.unpad_chunk(current_data)
-                            current_data = FileStreamer.decompress_chunk(current_data, compression)
-                            f_out.write(current_data)
-                            hasher.update(current_data)
-
-                    if hasher.hexdigest() != entry["sha256"]:
-                        raise ValueError(f"Decrypted file SHA-256 mismatch for: {rel_path}")
+                        if hasher.hexdigest() != entry["sha256"]:
+                            raise ValueError(f"Decrypted file SHA-256 mismatch for: {rel_path}")
+                        os.replace(tmp_dest, dest_file)
+                    except Exception:
+                        with contextlib.suppress(OSError):
+                            if tmp_dest.exists():
+                                tmp_dest.unlink()
+                        raise
                 return final_root
             finally:
                 keys.wipe()

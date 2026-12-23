@@ -11,6 +11,7 @@ class FileStreamer:
     """
 
     DEFAULT_CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB
+    MAX_DECOMPRESSED_CHUNK_BYTES = 256 * 1024 * 1024  # 256 MiB zip-bomb cap
 
     @staticmethod
     def file_chunk_generator(
@@ -36,10 +37,28 @@ class FileStreamer:
             return data
         raise ValueError(f"Unsupported compression mode: {mode}")
 
-    @staticmethod
-    def decompress_chunk(data: bytes, mode: str = "zlib") -> bytes:
+    @classmethod
+    def decompress_chunk(
+        cls,
+        data: bytes,
+        mode: str = "zlib",
+        max_output_bytes: int = MAX_DECOMPRESSED_CHUNK_BYTES,
+    ) -> bytes:
         if mode == "zlib":
-            return zlib.decompress(data)
+            decompressor = zlib.decompressobj()
+            out = decompressor.decompress(data, max_output_bytes + 1)
+            if len(out) > max_output_bytes or decompressor.unconsumed_tail:
+                raise ValueError(
+                    "SECURITY ALERT: Decompressed chunk exceeds maximum allowed size "
+                    "(possible zip-bomb attack)!"
+                )
+            tail = decompressor.flush()
+            if len(out) + len(tail) > max_output_bytes:
+                raise ValueError(
+                    "SECURITY ALERT: Decompressed chunk exceeds maximum allowed size "
+                    "(possible zip-bomb attack)!"
+                )
+            return out + tail
         if mode == "none":
             return data
         raise ValueError(f"Unsupported compression mode: {mode}")

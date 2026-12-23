@@ -88,6 +88,8 @@ class EncryptedCredentialVault:
             raise FileNotFoundError(f"Encrypted credential profile not found: {profile_name}")
 
         doc = json.loads(path.read_text(encoding="utf-8"))
+        if doc.get("format") != "obsidian-cred-v2":
+            raise ValueError(f"Unsupported credential vault format: {doc.get('format')!r}")
         salt = bytes.fromhex(doc["kdf_salt_hex"])
         kdf_params = doc["kdf_params"]
         pipeline = list(doc["pipeline"])

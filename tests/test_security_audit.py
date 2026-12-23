@@ -404,3 +404,92 @@ def test_web_ui_hardening_dns_rebinding_onetime_token_autolock_and_config(
         client.put("/api/config", json={"default_mode": "no_encryption"}, headers=headers).status_code
         == 400
     )
+
+
+# =============================================================================
+#  N-1 .. N-7: Deep Security Audit Findings
+# =============================================================================
+
+
+def test_n1_zip_bomb_decompression_blocked() -> None:
+    import zlib
+
+    from obsidian.utils.io_streams import FileStreamer
+
+    # 2 MiB of zeros compresses to ~2 KiB; cap at 64 KiB to simulate zip bomb
+    bomb = zlib.compress(b"\x00" * (2 * 1024 * 1024), level=9)
+    with pytest.raises(ValueError, match="zip-bomb"):
+        FileStreamer.decompress_chunk(bomb, mode="zlib", max_output_bytes=64 * 1024)
+
+
+def test_n2_corrupted_restore_leaves_no_partial_plaintext(tmp_path: Path) -> None:
+    src = tmp_path / "secret.bin"
+    src.write_bytes(os.urandom(32 * 1024))
+    vault_dir = tmp_path / "vault"
+    storage = LocalStorageBackend(vault_dir)
+    proc = ObsidianProcessor()
+
+    with SecureBuffer("AtomicPass!123") as pwd:
+        opts = BackupOptions(
+            mode="password_only",
+            chunk_size_bytes=8 * 1024,
+            kdf=FAST_KDF,
+        )
+        snap = proc.backup_to_storage(src, storage, password=pwd, options=opts)
+        # Corrupt one blob in storage
+        blobs = storage.list_keys(prefix="blobs/")
+        assert len(blobs) >= 2
+        corrupted = bytearray(storage.get_bytes(blobs[-1]))
+        corrupted[-1] ^= 0xFF
+        storage.put_bytes(blobs[-1], bytes(corrupted))
+
+        restore_out = tmp_path / "restored_atomic"
+        with pytest.raises(ValueError, match="CORRUPTION DETECTED"):
+            proc.restore_from_storage(
+                storage, restore_out, snapshot_id=snap.snapshot_id, password=pwd
+            )
+        # Neither target file nor temp file should remain on disk
+        if restore_out.exists():
+            assert list(restore_out.rglob("*")) == []
+
+
+def test_n3_snapshot_id_traversal_blocked(tmp_path: Path) -> None:
+    storage = LocalStorageBackend(tmp_path / "vault")
+    proc = ObsidianProcessor()
+    with pytest.raises(ValueError, match="Invalid snapshot_id"):
+        proc.inspect_snapshot(storage, "../blobs/evil")
+
+
+def test_n5_gdrive_invalid_profile_returns_400(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OBSIDIAN_HOME", str(tmp_path / "obs_home"))
+    cfg_path = tmp_path / "obs_home" / "config.yaml"
+    save_config(ObsidianConfig(kdf=FAST_KDF), cfg_path)
+    token = "tok-n5-test"
+    app = create_app(session_token=token, config_path=cfg_path)
+    client = TestClient(app, base_url="http://127.0.0.1")
+
+    res = client.post(
+        "/api/gdrive/credentials",
+        json={
+            "profile_name": "../evil",
+            "client_config_json": '{"installed": {}}',
+            "password": "StrongPassword!123",
+            "run_oauth": False,
+        },
+        headers={"X-Obsidian-Token": token},
+    )
+    assert res.status_code == 400
+
+
+def test_n7_config_ignores_unknown_keys() -> None:
+    cfg = ObsidianConfig.from_dict(
+        {
+            "version": "2.0",
+            "kdf": {"memory_cost_kib": 16384, "future_unknown_field": 999},
+            "security": {"air_gapped": True, "extra_flag": "ignored"},
+        }
+    )
+    assert cfg.kdf.memory_cost_kib == 16384
+    assert cfg.security.air_gapped is True
